@@ -1,4 +1,4 @@
-# xui - manage 3x-ui exits on MikroTik (RouterOS 7). v0.2-dev
+# xui - manage 3x-ui exits on MikroTik (RouterOS 7). v1.0
 # https://github.com/TrafXCloud/mikrotik-xui
 # Touches only objects whose comment starts with "xui:".
 #
@@ -27,6 +27,11 @@
   :local panelIn "2053"
   :local subPub "2096"
   :local subIn "2096"
+  # "tls apply": Caddy in front of the panel with a Let's Encrypt certificate (.31 is outside .2-lastIp)
+  :local caddyIp "172.17.0.31"
+  :local caddyVeth "veth-caddy"
+  :local caddyName "xui-caddy"
+  :local caddyImage "ghcr.io/trafxcloud/caddy:2.11.9"
   # install downloads xui-init.sh and xray-template.json from here
   :local repo "https://raw.githubusercontent.com/TrafXCloud/mikrotik-xui/main"
 
@@ -42,6 +47,25 @@
     :local all [:len [/ip route find where routing-table=$1 active]]
     :local bh [:len [/ip route find where routing-table=$1 active blackhole]]
     :return ($all > $bh)
+  }
+  # gateway of a table's default route (not a blackhole, lowest distance); "" if none
+  :local tableGw do={
+    :local g ""
+    :local gd 1000
+    :foreach r in=[/ip route find where routing-table=$1 dst-address=0.0.0.0/0 !blackhole] do={
+      :local d [/ip route get $r distance]
+      :local rg [:tostr [/ip route get $r gateway]]
+      :if ([:len $rg] > 0 && $d < $gd) do={ :set gd $d; :set g $rg }
+    }
+    :return $g
+  }
+  # true if to-mgmt already has a route (not a blackhole) via this gateway
+  :local mgmtHas do={
+    :local have false
+    :foreach r in=[/ip route find where routing-table="to-mgmt" !blackhole] do={
+      :if ([:tostr [/ip route get $r gateway]] = $1) do={ :set have true }
+    }
+    :return $have
   }
   # run a command built at run time; commands whose syntax differs between versions go
   # through this, so an unknown parameter does not break /import of the whole file
@@ -63,15 +87,34 @@
     :put "\$xui list"
     :put "\$xui table add <table> [ip]     (default: first free veth ip; also adds the table's gateway to to-mgmt)"
     :put "\$xui table del <table>          (refused while ports use it)"
+    :put "\$xui table sync [table]        (after changing a tunnel or table route; clears that table's old connections)"
     :put "\$xui port add <port> <table> [tcp|udp|both]   (default tcp)"
     :put "\$xui port move <port> <table>"
     :put "\$xui port del <port>"
     :put "\$xui install                   (checklist only, changes nothing)"
     :put "\$xui install apply [password] (creates only the ADD items; panel user trafx, random password if none)"
     :put "\$xui tls                       (panel https status)"
-    :put "\$xui tls apply | off           (self-signed https for the panel; restarts the container)"
+    :put "\$xui tls apply                 (trusted Let's Encrypt https for panel and subscription, via Caddy; needs port 80)"
+    :put "\$xui tls apply self            (self-signed https for the panel, no port 80 needed)"
+    :put "\$xui tls off                   (plain http again)"
     :put "\$xui uninstall                 (lists what would be removed, changes nothing)"
     :put "\$xui uninstall apply           (removes everything xui made; panel data is kept)"
+    :return ""
+  }
+
+  # without the container package /interface veth and /container do not exist: every command below would
+  # stop with "bad command name"
+  :if ([:len [/system package find where name="container"]] = 0) do={
+    :local v [/system resource get version]
+    :if ([:typeof [:find $v " "]] = "num") do={ :set v [:pick $v 0 [:find $v " "]] }
+    :local ar [/system resource get architecture-name]
+    :local sfx ""
+    :if ($ar != "x86_64" && $ar != "x86") do={ :set sfx ("-" . $ar) }
+    :put "the container package is not installed. Get it (same version as RouterOS), then reboot:"
+    :put ("  /tool fetch url=\"https://download.mikrotik.com/routeros/" . $v . "/container-" . $v . $sfx . ".npk\"")
+    :put "  /system reboot"
+    :put "then turn containers on (it asks for a power cycle or the reset button within 5 minutes):"
+    :put "  /system device-mode update container=yes"
     :return ""
   }
 
@@ -142,6 +185,65 @@
       :set gws ($gws . " " . [:tostr [/ip route get $r gateway]] . "/d" . [/ip route get $r distance])
     }
     :put ("to-mgmt (panel, dns, unmatched): " . $m . "  via:" . $gws)
+    :local pm "straight to 3x-ui (http, or self-signed https; see \$xui tls)"
+    :foreach r in=[/ip firewall nat find where comment="xui:panel"] do={ :if ([:tostr [/ip firewall nat get $r to-addresses]] = $caddyIp) do={ :set pm "https, Let's Encrypt via Caddy" } }
+    :put ("panel: " . $pm)
+    # the to-mgmt copies are fixed gateways: they do not follow a later change of the table's route
+    :local stale false
+    :foreach t,ip in=$tables do={
+      :local cur [$tableGw $t]
+      :local mine [/ip route find where routing-table="to-mgmt" comment=("xui:mgmt=" . $t)]
+      :if ([:len $mine] > 0) do={
+        :local g [:tostr [/ip route get ($mine->0) gateway]]
+        :if ([:len $cur] > 0 && $cur != $g) do={ :put ("WARNING: to-mgmt has " . $g . " for " . $t . ", but " . $t . " now goes via " . $cur); :set stale true }
+      } else={
+        :if ([:len $cur] > 0 && ![$mgmtHas $cur]) do={ :put ("WARNING: to-mgmt has no route via " . $t . " (" . $cur . ")"); :set stale true }
+      }
+    }
+    :if ($stale) do={ :put "fix: :global xui; \$xui table sync" }
+    :return ""
+  }
+
+  # ---- table sync ----
+  # after a tunnel or a table route was changed: make the to-mgmt copies match the tables again,
+  # and clear the open connections of a table whose gateway changed (masquerade keeps the source
+  # address a connection started with, so those connections would leave with the old tunnel's ip).
+  # "table sync <table>" also clears that table's connections (a changed route that to-mgmt has no copy of).
+  :if ($cmd = "table" && $sub = "sync") do={
+    :if ([:len [/routing table find where name="to-mgmt"]] = 0) do={ :error "no to-mgmt table; run \$xui install" }
+    :if ([:len $a3] > 0 && [:typeof ($tables->$a3)] = "nothing") do={ :error ("table " . $a3 . " is not in xui") }
+    :local n 0
+    :foreach t,ip in=$tables do={
+      :local cur [$tableGw $t]
+      :local clear ($t = $a3)
+      :local mine [/ip route find where routing-table="to-mgmt" comment=("xui:mgmt=" . $t)]
+      :if ([:len $mine] > 0) do={
+        :local g [:tostr [/ip route get ($mine->0) gateway]]
+        :if ([:len $cur] > 0 && $cur != $g) do={
+          /ip route set ($mine->0) gateway=$cur
+          :put ("to-mgmt: " . $t . " now via " . $cur . " (was " . $g . ")")
+          :set clear true
+          :set n ($n + 1)
+        }
+      } else={
+        :if ([:len $cur] > 0 && ![$mgmtHas $cur]) do={
+          :local maxd 0
+          :foreach r in=[/ip route find where routing-table="to-mgmt" !blackhole] do={
+            :local d [/ip route get $r distance]
+            :if ($d > $maxd) do={ :set maxd $d }
+          }
+          /ip route add dst-address=0.0.0.0/0 gateway=$cur routing-table=to-mgmt distance=($maxd + 1) comment=("xui:mgmt=" . $t)
+          :put ("to-mgmt: added " . $cur . " for " . $t . " with distance " . ($maxd + 1))
+          :set n ($n + 1)
+        }
+      }
+      :if ($clear) do={
+        :local cs [/ip firewall connection find where src-address~("^" . $ip . ":")]
+        :do { /ip firewall connection remove $cs } on-error={}
+        :put ("  cleared " . [:len $cs] . " open connections of " . $t . " (" . $ip . "); its users reconnect on their own")
+      }
+    }
+    :if ($n = 0 && [:len $a3] = 0) do={ :put "to-mgmt matches the tables; nothing to change." }
     :return ""
   }
 
@@ -185,13 +287,7 @@
     :if ([:len [/routing table find where name="to-mgmt"]] = 0) do={
       :put "WARNING: no to-mgmt table; run \$xui install"
     } else={
-      :local g ""
-      :local gd 1000
-      :foreach r in=[/ip route find where routing-table=$t dst-address=0.0.0.0/0 !blackhole] do={
-        :local d [/ip route get $r distance]
-        :local rg [:tostr [/ip route get $r gateway]]
-        :if ([:len $rg] > 0 && $d < $gd) do={ :set gd $d; :set g $rg }
-      }
+      :local g [$tableGw $t]
       :if ([:len $g] = 0) do={
         :put ("to-mgmt: " . $t . " has no default route with a gateway; to-mgmt not changed")
       } else={
@@ -573,10 +669,10 @@
 
       # nat
       :local keep [/ip firewall nat find where comment="xui:keep-client-ip"]
-      # srcnat rules in order; xui:hairpin may stand above xui:keep-client-ip
+      # srcnat rules in order; xui:hairpin and xui:hairpin-caddy may stand above xui:keep-client-ip
       :local sn ({})
       :foreach r in=[/ip firewall nat find where chain=srcnat !dynamic] do={
-        :if ([:tostr [/ip firewall nat get $r comment]] != "xui:hairpin") do={ :set sn ($sn, $r) }
+        :if ([:pick [:tostr [/ip firewall nat get $r comment]] 0 11] != "xui:hairpin") do={ :set sn ($sn, $r) }
       }
       :if ([:len $keep] = 0) do={
         :if ($pass = "apply") do={
@@ -719,6 +815,7 @@
           :put "     and set the xray template: https://github.com/TrafXCloud/mikrotik-xui/blob/main/xray-template.json"
         }
         :if ($login = "kept") do={ :put "     login and xray template are the old ones (panel data was kept)" }
+        :put "     https for the panel (recommended, before you log in): :global xui; \$xui tls apply"
         :if ([:len $tables] = 0) do={ :put "  2. :global xui; \$xui table add <routing table>      (one per tunnel; the first one also carries the panel and dns)" }
         :if ([:len $portTable] = 0) do={ :put "  3. :global xui; \$xui port add <port> <table>, then create the inbound on that port in the panel" }
         :if ([:len $tables] > 0 && [:len $portTable] > 0) do={ :put "  2. see your tables and ports: :global xui; \$xui list" }
@@ -728,11 +825,22 @@
   }
 
   # ---- tls ----
-  # self-signed https for the panel. The router only writes xui-tls.env (on/off and its public ip)
-  # into the data folder and restarts the container; xui-init.sh makes the key inside the container,
-  # so the key never passes through the router or its log. Subscription stays http.
+  # "tls apply": Caddy (own container on its own veth) in front of the panel and the subscription,
+  #   with a publicly trusted Let's Encrypt certificate for the router's ip (6-day, Caddy renews it
+  #   without a restart). Router port 80 goes to Caddy for the http-01 check. The panel itself stays
+  #   plain http, reachable only from the bridge. Caddy first gets the certificate; only then the
+  #   public ports move to it, so a failed certificate leaves the panel as it was.
+  # "tls apply self": self-signed certificate made inside the 3x-ui container (no port 80 needed;
+  #   programs that check certificates, such as a management panel, refuse it).
+  # "tls off": plain http again.
+  # The router writes xui-tls.env into the panel data folder and restarts 3x-ui; xui-init.sh does
+  # the rest inside the container, so no key passes through the router or its log.
   :if ($cmd = "tls") do={
-    :if ([:len $sub] > 0 && $sub != "apply" && $sub != "off") do={ :error "usage: \$xui tls [apply|off]" }
+    :if ([:len $sub] > 0 && $sub != "apply" && $sub != "off") do={ :error "usage: \$xui tls [apply [self] | off]" }
+    :if ($sub = "apply" && [:len $a3] > 0 && $a3 != "self") do={ :error "usage: \$xui tls apply [self]" }
+    :local want "acme"
+    :if ($a3 = "self") do={ :set want "self" }
+    :if ($sub = "off") do={ :set want "off" }
     :local cs [/container find where interface=$veth]
     :if ([:len $cs] = 0) do={ :error ("no container on " . $veth . "; run \$xui install apply first") }
     :local c ($cs->0)
@@ -752,89 +860,243 @@
       :if ([:len $wip] = 0) do={ :local ad [:tostr [/ip address get $a address]]; :set wip [:pick $ad 0 [:find $ad "/"]] }
     }
     :if ([:len $wip] = 0) do={ :error "no ip on the WAN (in-interface of nat rule xui:panel); run \$xui install" }
-    # on = the certificate is in the data folder; its ip is in tls/panel.ip
+    # Caddy's folder sits next to the panel data folder; its certificates are kept in etc/data
+    :local ls -1
+    :for i from=0 to=([:len $dd] - 1) do={ :if ([:pick $dd $i] = "/") do={ :set ls $i } }
+    :local cdir $caddyName
+    :if ($ls > 0) do={ :set cdir ([:pick $dd 0 $ls] . "/" . $caddyName) }
+    :local hasCert do={
+      :return ([:len [/file find where name~($1 . "/etc/data/caddy/certificates/") name~($2 . ".crt\$")]] > 0)
+    }
+    # current mode: acme = the public panel port goes to Caddy; self = a self-signed certificate is there
+    :local acmeOn false
+    :foreach r in=[/ip firewall nat find where comment="xui:panel"] do={ :if ([:tostr [/ip firewall nat get $r to-addresses]] = $caddyIp) do={ :set acmeOn true } }
     :local cip ""
     :foreach f in=[/file find where name=($dd . "/tls/panel.ip")] do={ :do { :set cip [:tostr [/file get $f contents]] } on-error={} }
     :if ([:len $cip] > 0 && [:pick $cip ([:len $cip] - 1)] = "\n") do={ :set cip [:pick $cip 0 ([:len $cip] - 1)] }
-    :local on ([:len [/file find where name=($dd . "/tls/panel.crt")]] > 0)
+    :local selfOn ([:len [/file find where name=($dd . "/tls/panel.crt")]] > 0)
 
     :if ([:len $sub] = 0) do={
-      :if ($on) do={
-        :put ("panel: https://" . $wip . ":" . $panelPub . "  (self-signed certificate for " . $cip . ")")
-        :if ($cip != $wip) do={ :put "WARNING: the router ip changed; run :global xui; \$xui tls apply to make a new certificate" }
+      :if ($acmeOn) do={
+        :local cert "certificate NOT there yet: see /log print where message~\"$caddyName\""
+        :if ([$hasCert $cdir $wip]) do={ :set cert "Let's Encrypt certificate, Caddy renews it on its own" }
+        :put ("panel: https://" . $wip . ":" . $panelPub . "   subscription: https://" . $wip . ":" . $subPub . "  (" . $cert . ")")
         :put "to go back to http: :global xui; \$xui tls off"
       } else={
-        :put ("panel: http://" . $wip . ":" . $panelPub . "  (no tls: the panel password crosses the internet unencrypted)")
-        :put "to turn https on: :global xui; \$xui tls apply"
-        :put "  (restarts the container: xui users are cut for about 10 seconds. The subscription port stays http)"
+        :if ($selfOn) do={
+          :put ("panel: https://" . $wip . ":" . $panelPub . "  (self-signed certificate for " . $cip . "; subscription stays http)")
+          :if ($cip != $wip) do={ :put "WARNING: the router ip changed; run :global xui; \$xui tls apply self again" }
+          :put "for a trusted certificate: :global xui; \$xui tls apply   (needs router port 80 from the internet)"
+        } else={
+          :put ("panel: http://" . $wip . ":" . $panelPub . "  (no tls: the panel password crosses the internet unencrypted)")
+          :put "to turn https on: :global xui; \$xui tls apply   (Let's Encrypt; router port 80 goes to Caddy)"
+          :put "  without port 80:  :global xui; \$xui tls apply self   (self-signed; browsers warn, management programs refuse it)"
+        }
       }
       :return ""
     }
 
-    # xui-init.sh in the data folder may be from before tls: get the current one. Download to a
-    # side name first, so a failed or stale (GitHub cache) download does not replace a working one.
-    :local isNew do={
+    :if ($want = "off" && !$acmeOn && !$selfOn) do={ :put ("tls is already off: http://" . $wip . ":" . $panelPub); :return "" }
+    :if ($want = "self" && !$acmeOn && $selfOn && $cip = $wip) do={ :put ("self-signed https is already on: https://" . $wip . ":" . $panelPub); :return "" }
+
+    # ---- checks before anything changes ----
+    :local br ""
+    :if ($want = "acme") do={
+      :local ipv [:toip $wip]
+      :if ($ipv in 10.0.0.0/8 || $ipv in 172.16.0.0/12 || $ipv in 192.168.0.0/16 || $ipv in 100.64.0.0/10) do={
+        :error ("the WAN ip " . $wip . " is private (the router is behind another NAT): Let's Encrypt cannot reach it. Use: \$xui tls apply self")
+      }
+      :foreach r in=[/ip firewall nat find where chain=dstnat protocol=tcp dst-port=80] do={
+        :if ([:tostr [/ip firewall nat get $r comment]] != "xui:acme") do={ :error "another dstnat rule already uses tcp/80; Caddy needs router port 80 for Let's Encrypt. Use: \$xui tls apply self" }
+      }
+      :foreach a in=[/ip address find where address=($prefix . "1/24")] do={ :set br [/ip address get $a interface] }
+      :if ([:len $br] = 0) do={ :error ("no bridge with " . $prefix . "1/24; run \$xui install") }
+    }
+
+    # ---- xui-init.sh and the Caddyfile in the data folders: get current ones from GitHub ----
+    # Download to a side name first, so a failed or stale (GitHub cache) download replaces nothing.
+    :local hasText do={
       :local ok false
-      :foreach f in=[/file find where name=$1] do={ :do { :set ok ([:typeof [:find [/file get $f contents] "xui-tls"]] = "num") } on-error={} }
+      :foreach f in=[/file find where name=$1] do={ :do { :set ok ([:typeof [:find [/file get $f contents] $2]] = "num") } on-error={} }
       :return $ok
     }
-    :local initF ($dd . "/xui-init.sh")
-    :if (![$isNew $initF]) do={
-      :local tmpF ($dd . "/xui-init.sh.new")
-      :do { /file remove [find where name=$tmpF] } on-error={}
-      :do { :local r [/tool fetch url=($repo . "/xui-init.sh") dst-path=$tmpF as-value] } on-error={}
-      :delay 1s
-      :local good [$isNew $tmpF]
-      :do { /file remove [find where name=$tmpF] } on-error={}
-      :if (!$good) do={ :error "could not get the new xui-init.sh from GitHub (no internet, or GitHub still serves an old copy: try again in a few minutes). Nothing was changed." }
-      :do { :local r [/tool fetch url=($repo . "/xui-init.sh") dst-path=$initF as-value] } on-error={}
-      :delay 1s
-      :if (![$isNew $initF]) do={ :error ("could not replace " . $initF . "; nothing else was changed") }
-      :put "  DONE  xui-init.sh updated"
-    }
-
-    :local envF ($dd . "/xui-tls.env")
-    :do { /file remove [find where name=$envF] } on-error={}
-    :local body "XUI_TLS=\\\"off\\\"\\n"
-    :if ($sub = "apply") do={ :set body ("XUI_TLS=\\\"on\\\"\\nXUI_TLS_IP=\\\"" . $wip . "\\\"\\n") }
-    :if (![$run ("/file add name=\"" . $envF . "\" contents=\"" . $body . "\"")]) do={ :error ("could not write " . $envF) }
-    :put ("  DONE  " . $envF)
-
-    # restart; xui-init.sh logs "xui-tls: ..." on the way up (only new log lines count)
-    :local nLog [:len [/log find where message~"xui-tls: "]]
-    :local cn [/container get $c name]
-    :put ("        restarting container " . $cn . "...")
-    :do { /container stop $c } on-error={}
-    :local i 0
-    :while ([$ctRunning $c] && $i < 30) do={ :delay 2s; :set i ($i + 1) }
-    :if ([$ctRunning $c]) do={ :error ("container " . $cn . " did not stop in 60s; it applies tls on its next start") }
-    :local up false
-    :for j from=1 to=24 do={
-      :if (!$up) do={
-        :do { /container start $c } on-error={}
-        :delay 5s
-        :set up [$ctRunning $c]
+    :local getFiles ({"xui-init.sh"=$dd})
+    :if ($want = "acme") do={ :set ($getFiles->"Caddyfile") ($cdir . "/etc") }
+    :foreach fn,dir in=$getFiles do={
+      :local mark "XUI_TLS_PROXY"
+      :if ($fn = "Caddyfile") do={ :set mark "XUI_SUB_PORT" }
+      :local dst ($dir . "/" . $fn)
+      :if (![$hasText $dst $mark]) do={
+        :local tmpF ($dst . ".new")
+        :do { /file remove [find where name=$tmpF] } on-error={}
+        :do { :local r [/tool fetch url=($repo . "/" . $fn) dst-path=$tmpF as-value] } on-error={}
+        :delay 1s
+        :local good [$hasText $tmpF $mark]
+        :do { /file remove [find where name=$tmpF] } on-error={}
+        :if (!$good) do={ :error ("could not get the current " . $fn . " from GitHub (no internet, or GitHub still serves an old copy: try again in a few minutes). Nothing was changed.") }
+        :do { :local r [/tool fetch url=($repo . "/" . $fn) dst-path=$dst as-value] } on-error={}
+        :delay 1s
+        :if (![$hasText $dst $mark]) do={ :error ("could not write " . $dst . "; nothing else was changed") }
+        :put ("  DONE  " . $dst . " updated")
       }
     }
-    :if (!$up) do={ :error ("container " . $cn . " is not running after 2 minutes; check /container print and /log print where topics~\"container\"") }
-    :local res ""
-    :for j from=1 to=30 do={
-      :if ([:len $res] = 0) do={
-        :local ls [/log find where message~"xui-tls: "]
-        :if ([:len $ls] > $nLog) do={ :set res [/log get ($ls->([:len $ls] - 1)) message] } else={ :delay 2s }
+
+    # ---- acme, step 1: Caddy gets its certificate (the public panel ports do not move yet) ----
+    :local oldIp ""
+    :if ($want = "acme") do={
+      :foreach e in=[/container envs find] do={
+        :local en ""
+        :do { :set en [:tostr [/container envs get $e list]] } on-error={ :do { :set en [:tostr [/container envs get $e name]] } on-error={} }
+        :if ($en = $caddyName && [:tostr [/container envs get $e key]] = "XUI_IP") do={ :set oldIp [:tostr [/container envs get $e value]] }
       }
+      :if ([:len [/interface veth find where name=$caddyVeth]] = 0) do={
+        /interface veth add name=$caddyVeth address=($caddyIp . "/24") gateway=($prefix . "1") comment="xui:caddy"
+        /interface bridge port add bridge=$br interface=$caddyVeth comment="xui:caddy"
+        :put ("  DONE  veth " . $caddyVeth . " with " . $caddyIp . ", port of " . $br)
+      }
+      # env and mount lists, made fresh every time (the router ip may have changed)
+      :foreach m in={"envs";"mounts"} do={
+        :foreach q in={"list";"name"} do={ [$run ("/container " . $m . " remove [find where " . $q . "=" . $caddyName . "]")] }
+      }
+      :local envs ({"XUI_IP"=$wip; "XUI_PANEL_PORT"=$panelPub; "XUI_PANEL"=($panelIp . ":" . $panelIn); "XUI_SUB_PORT"=$subPub; "XUI_SUB"=($panelIp . ":" . $subIn); "XDG_DATA_HOME"="/etc/caddy/data"; "XDG_CONFIG_HOME"="/etc/caddy/config"})
+      :foreach k,v in=$envs do={
+        :if (![$run ("/container envs add list=" . $caddyName . " key=" . $k . " value=\"" . $v . "\"")]) do={ [$run ("/container envs add name=" . $caddyName . " key=" . $k . " value=\"" . $v . "\"")] }
+      }
+      :if (![$run ("/container mounts add list=" . $caddyName . " src=\"" . $cdir . "/etc\" dst=/etc/caddy")]) do={ [$run ("/container mounts add name=" . $caddyName . " src=\"" . $cdir . "/etc\" dst=/etc/caddy")] }
+      :local cc [/container find where name=$caddyName]
+      :if ([:len $cc] = 0) do={
+        :local cAdd ("/container add name=" . $caddyName . " remote-image=" . $caddyImage . " interface=" . $caddyVeth . " root-dir=\"" . $cdir . "/root\" start-on-boot=yes logging=yes")
+        :if (![$run ($cAdd . " envlists=" . $caddyName . " mountlists=" . $caddyName)]) do={
+          :if (![$run ($cAdd . " envlist=" . $caddyName . " mounts=" . $caddyName)]) do={ :error "could not add the caddy container; see /log print where topics~\"container\"" }
+        }
+        :put ("  DONE  container " . $caddyName . " from " . $caddyImage . " (downloading, this can take a minute...)")
+        :set cc [/container find where name=$caddyName]
+      } else={
+        # restart so it reads the new env
+        :do { /container stop ($cc->0) } on-error={}
+        :local i 0
+        :while ([$ctRunning ($cc->0)] && $i < 30) do={ :delay 2s; :set i ($i + 1) }
+      }
+      :local up false
+      :for j from=1 to=60 do={
+        :if (!$up) do={
+          :do { /container start ($cc->0) } on-error={}
+          :delay 5s
+          :set up [$ctRunning ($cc->0)]
+        }
+      }
+      :if (!$up) do={ :error ("container " . $caddyName . " is not running after 5 minutes; check /container print and /log print where topics~\"container\". The panel was not changed.") }
+      :put ("  DONE  container " . $caddyName . " is running")
+      :if ([:len [/ip firewall nat find where comment="xui:acme"]] = 0) do={
+        /ip firewall nat add chain=dstnat in-interface=$wan dst-address-type=local protocol=tcp dst-port=80 action=dst-nat to-addresses=$caddyIp to-ports=80 comment="xui:acme"
+        :put ("  DONE  nat xui:acme: " . $wan . ":80 -> " . $caddyIp . ":80 (Let's Encrypt check)")
+      }
+      :foreach s in=[/ip service find where name=www !disabled port=80] do={ :put "  NOTE  Webfig (www) on port 80 no longer opens from the WAN: Caddy has that port there" }
+      :put "        waiting for the Let's Encrypt certificate (up to 2 minutes)..."
+      :local got false
+      :for j from=1 to=40 do={
+        :if (!$got) do={ :set got [$hasCert $cdir $wip]; :if (!$got) do={ :delay 3s } }
+      }
+      :if (!$got) do={
+        :error ("no certificate yet; the panel was not changed and Caddy keeps trying. Router port 80 must be reachable from the internet. See /log print where message~\"" . $caddyName . "\" (look for \"challenge failed\"), then run \$xui tls apply again; or \$xui tls apply self")
+      }
+      :put ("  DONE  Let's Encrypt certificate for " . $wip)
     }
-    :put ("  DONE  container " . $cn . " is running")
-    :if ([:len $res] = 0) do={ :error "no xui-tls line in the log; see /log print where message~\"xui-\"" }
-    :if ([:typeof [:find $res "could not"]] = "num") do={ :error $res }
-    :put ("  OK    " . $res)
-    :if ($sub = "apply") do={
+
+    # ---- going away from acme: the public ports back to the panel itself ----
+    :if ($want != "acme" && $acmeOn) do={
+      :foreach cmt in={"xui:panel";"xui:hairpin-panel"} do={ /ip firewall nat set [find where comment=$cmt] to-addresses=$panelIp to-ports=$panelIn }
+      :foreach cmt in={"xui:sub";"xui:hairpin-sub"} do={ /ip firewall nat set [find where comment=$cmt] to-addresses=$panelIp to-ports=$subIn }
+      /ip firewall nat remove [find where comment="xui:acme" or comment="xui:hairpin-caddy"]
+      :put ("  DONE  panel and subscription ports back to " . $panelIp)
+    }
+
+    # ---- 3x-ui: xui-tls.env and a restart (skipped when only Caddy was refreshed) ----
+    :local need true
+    :if ($want = "acme" && $acmeOn && $oldIp = $wip) do={ :set need false }
+    :if ($need) do={
+      :local envF ($dd . "/xui-tls.env")
+      :do { /file remove [find where name=$envF] } on-error={}
+      :local mode "proxy"
+      :if ($want = "self") do={ :set mode "self" }
+      :if ($want = "off") do={ :set mode "off" }
+      :local body ("XUI_TLS=\\\"" . $mode . "\\\"\\nXUI_TLS_IP=\\\"" . $wip . "\\\"\\nXUI_TLS_SUBPORT=\\\"" . $subPub . "\\\"\\nXUI_TLS_PROXY=\\\"" . $caddyIp . "\\\"\\n")
+      :if (![$run ("/file add name=\"" . $envF . "\" contents=\"" . $body . "\"")]) do={ :error ("could not write " . $envF) }
+      :local nLog [:len [/log find where message~"xui-tls: "]]
+      :local cn [/container get $c name]
+      :put ("        restarting container " . $cn . " (xui users are cut for about 10 seconds)...")
+      :do { /container stop $c } on-error={}
+      :local i 0
+      :while ([$ctRunning $c] && $i < 30) do={ :delay 2s; :set i ($i + 1) }
+      :if ([$ctRunning $c]) do={ :error ("container " . $cn . " did not stop in 60s; it applies the tls mode on its next start") }
+      :local up false
+      :for j from=1 to=24 do={
+        :if (!$up) do={
+          :do { /container start $c } on-error={}
+          :delay 5s
+          :set up [$ctRunning $c]
+        }
+      }
+      :if (!$up) do={ :error ("container " . $cn . " is not running after 2 minutes; check /container print and /log print where topics~\"container\"") }
+      :local res ""
+      :for j from=1 to=30 do={
+        :if ([:len $res] = 0) do={
+          :local lg [/log find where message~"xui-tls: "]
+          :if ([:len $lg] > $nLog) do={ :set res [/log get ($lg->([:len $lg] - 1)) message] } else={ :delay 2s }
+        }
+      }
+      :if ([:len $res] = 0) do={ :error "no xui-tls line in the log; see /log print where message~\"xui-\"" }
+      :if ([:typeof [:find $res "could not"]] = "num") do={ :error $res }
+      :put ("  OK    " . $res)
+    }
+
+    # ---- acme, step 2: the public panel and subscription ports move to Caddy ----
+    :if ($want = "acme") do={
+      :foreach cmt in={"xui:panel";"xui:hairpin-panel"} do={ /ip firewall nat set [find where comment=$cmt] to-addresses=$caddyIp to-ports=$panelPub }
+      :foreach cmt in={"xui:sub";"xui:hairpin-sub"} do={ /ip firewall nat set [find where comment=$cmt] to-addresses=$caddyIp to-ports=$subPub }
+      # like xui:hairpin: xui users reaching Caddy through the router's public ip
+      :if ([:len [/ip firewall nat find where comment="xui:hairpin-caddy"]] = 0) do={
+        :local k [/ip firewall nat find where comment="xui:keep-client-ip"]
+        :if ([:len $k] > 0) do={
+          /ip firewall nat add chain=srcnat src-address=$net dst-address=$caddyIp action=masquerade comment="xui:hairpin-caddy" place-before=($k->0)
+        } else={
+          /ip firewall nat add chain=srcnat src-address=$net dst-address=$caddyIp action=masquerade comment="xui:hairpin-caddy"
+        }
+      }
+      :put ("  DONE  ports " . $panelPub . " and " . $subPub . " go to Caddy (" . $caddyIp . ")")
+      :put ""
+      :put ("panel:        https://" . $wip . ":" . $panelPub . "   (trusted certificate, no browser warning)")
+      :put ("subscription: https://" . $wip . ":" . $subPub . "   (the links in the panel are https now)")
+      :put "  http:// no longer opens them. Caddy renews the certificate every few days on its own;"
+      :put "  router port 80 must stay open to the internet for that."
+    }
+
+    # ---- going away from acme, last: remove Caddy (its folder with the certificate is kept) ----
+    :if ($want != "acme" && $acmeOn) do={
+      :foreach x in=[/container find where name=$caddyName] do={
+        :do { /container stop $x } on-error={}
+        :local i 0
+        :while ([$ctRunning $x] && $i < 30) do={ :delay 2s; :set i ($i + 1) }
+      }
+      :local i 0
+      :while ([:len [/container find where name=$caddyName]] > 0 && $i < 30) do={
+        :do { /container remove [find where name=$caddyName] } on-error={}
+        :if ([:len [/container find where name=$caddyName]] > 0) do={ :delay 2s }
+        :set i ($i + 1)
+      }
+      :foreach m in={"envs";"mounts"} do={
+        :foreach q in={"list";"name"} do={ [$run ("/container " . $m . " remove [find where " . $q . "=" . $caddyName . "]")] }
+      }
+      /interface bridge port remove [find where comment="xui:caddy"]
+      /interface veth remove [find where comment="xui:caddy"]
+      :put ("  DONE  container " . $caddyName . " removed (its folder " . $cdir . " with the certificate is kept)")
+    }
+    :if ($want = "self") do={
       :put ("panel: https://" . $wip . ":" . $panelPub)
       :put "  the browser warns once (self-signed certificate): Advanced, then Proceed / Accept the risk."
       :put "  http:// no longer opens the panel. The subscription port stays http."
-    } else={
-      :put ("panel: http://" . $wip . ":" . $panelPub)
     }
+    :if ($want = "off") do={ :put ("panel: http://" . $wip . ":" . $panelPub) }
     :return ""
   }
 
@@ -907,6 +1169,29 @@
       }
     }
 
+    # Caddy ("tls apply"): its container, env and mount lists. Its folder (certificate) is kept.
+    :foreach x in=[/container find where name=$caddyName] do={
+      :if ($ap) do={
+        :do { /container stop $x } on-error={}
+        :local i 0
+        :while ([$ctRunning $x] && $i < 30) do={ :delay 2s; :set i ($i + 1) }
+        :set i 0
+        :while ([:len [/container find where name=$caddyName]] > 0 && $i < 30) do={
+          :do { /container remove [find where name=$caddyName] } on-error={}
+          :if ([:len [/container find where name=$caddyName]] > 0) do={ :delay 2s }
+          :set i ($i + 1)
+        }
+        :if ([:len [/container find where name=$caddyName]] > 0) do={ :error ("container " . $caddyName . " could not be removed in 60s; run \$xui uninstall apply again") }
+        :put ("  DONE  container " . $caddyName . " removed")
+      } else={ :put ("  DEL   container " . $caddyName . " (Caddy for tls; its folder with the certificate is kept)") }
+      :set n ($n + 1)
+    }
+    :if ($ap) do={
+      :foreach m in={"envs";"mounts"} do={
+        :foreach q in={"list";"name"} do={ [$run ("/container " . $m . " remove [find where " . $q . "=" . $caddyName . "]")] }
+      }
+    }
+
     # 3. rules. All have a comment that starts with xui:
     :foreach r in=[/ip firewall mangle find where comment~"^xui:"] do={ :put ("  " . $tag . "mangle " . [/ip firewall mangle get $r comment] . " (" . [/ip firewall mangle get $r action] . ")"); :set n ($n + 1) }
     :if ($ap) do={ /ip firewall mangle remove [find where comment~"^xui:"] }
@@ -949,7 +1234,7 @@
     }
 
     # 5. veth and bridge, only the ones install made
-    :foreach v in=[/interface veth find where comment="xui:veth"] do={
+    :foreach v in=[/interface veth find where comment="xui:veth" or comment="xui:caddy"] do={
       :local vn [/interface veth get $v name]
       :put ("  " . $tag . "veth " . $vn)
       :if ($ap) do={
@@ -967,7 +1252,8 @@
       :local bn [/interface bridge get $b name]
       :local other 0
       :foreach p in=[/interface bridge port find where bridge=$bn] do={
-        :if ([:tostr [/interface bridge port get $p comment]] != "xui:veth") do={ :set other ($other + 1) }
+        :local pc [:tostr [/interface bridge port get $p comment]]
+        :if ($pc != "xui:veth" && $pc != "xui:caddy") do={ :set other ($other + 1) }
       }
       :if ($other > 0) do={
         :put ("  KEEP  bridge " . $bn . ": it has " . $other . " ports that xui did not add")

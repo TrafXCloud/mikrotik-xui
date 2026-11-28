@@ -3,7 +3,7 @@
 # "$xui install apply" puts this file, xray-template.json and xui-init.env in the data folder
 # (/etc/x-ui) and starts the container with: entrypoint=/bin/sh cmd=/etc/x-ui/xui-init.sh
 # Only when xui-init.env is there (a fresh install): set the panel login and the xray template.
-# When xui-tls.env is there ("$xui tls apply|off"): turn self-signed https for the panel on or off.
+# When xui-tls.env is there ("$xui tls ..."): set the panel's tls mode (proxy / self / off).
 # Then it always runs the image's normal entrypoint.
 D=/etc/x-ui
 cd /app || exit 1
@@ -34,26 +34,53 @@ if [ -f "$D/xui-init.env" ]; then
   rm -f "$D/xui-init.env"
 fi
 
-# "$xui tls apply|off" puts xui-tls.env here (XUI_TLS=on|off, XUI_TLS_IP=<router public ip>)
-# and restarts the container. The key is made here and never leaves the data folder.
-# Only the panel gets the certificate: subscription stays http (v2ray apps refuse self-signed).
-xui_db() {
+# "$xui tls ..." puts xui-tls.env here and restarts the container. XUI_TLS is one of:
+#   proxy  Caddy in front (Let's Encrypt): the panel serves plain http to Caddy only, and the
+#          subscription links it hands out are https://<ip>:<sub port> (XUI_TLS_SUBPORT)
+#   self   self-signed certificate made here (the key never leaves the data folder); the
+#          subscription stays http, since v2ray apps refuse self-signed certificates
+#   off    plain http
+# XUI_TLS_IP is the router's public ip, XUI_TLS_PROXY the ip Caddy talks to the panel from.
+xui_tls_db() {
   python3 - "$@" <<'EOF'
 import sqlite3, sys
+mode, ip, subport, proxy, crt, key = sys.argv[1:7]
 c = sqlite3.connect("/etc/x-ui/x-ui.db")
-for kv in sys.argv[1:]:
-    k, v = kv.split("=", 1)
+def get(k, d=""):
+    r = c.execute("select value from settings where key=?", (k,)).fetchone()
+    return r[0] if r and r[0] else d
+def put(k, v):
     if c.execute("update settings set value=? where key=?", (v, k)).rowcount == 0:
         c.execute("insert into settings(key, value) values(?, ?)", (k, v))
+base = "https://%s:%s" % (ip, subport)
+uris = {"subURI": "subPath", "subJsonURI": "subJsonPath", "subClashURI": "subClashPath"}
+defaults = {"subPath": "/sub/", "subJsonPath": "/json/", "subClashPath": "/clash/"}
+put("webCertFile", crt if mode == "self" else "")
+put("webKeyFile", key if mode == "self" else "")
+put("subCertFile", "")
+put("subKeyFile", "")
+for u, pth in uris.items():
+    if mode == "proxy":
+        put(u, base + get(pth, defaults[pth]))
+    elif get(u).startswith("https://%s:" % ip):
+        put(u, "")  # only the links xui set; a link the admin typed stays
+if mode == "proxy":
+    put("trustedProxyCIDRs", proxy + "/32")
+elif get("trustedProxyCIDRs") == proxy + "/32":
+    put("trustedProxyCIDRs", "")
 c.commit()
 EOF
 }
 if [ -f "$D/xui-tls.env" ]; then
   XUI_TLS=""
   XUI_TLS_IP=""
+  XUI_TLS_SUBPORT="2096"
+  XUI_TLS_PROXY=""
   . "$D/xui-tls.env"
   rm -f "$D/xui-tls.env"
-  if [ "$XUI_TLS" = "on" ] && [ -n "$XUI_TLS_IP" ]; then
+  [ "$XUI_TLS" = "on" ] && XUI_TLS="self"
+  OK=""
+  if [ "$XUI_TLS" = "self" ] && [ -n "$XUI_TLS_IP" ]; then
     mkdir -p "$D/tls"
     # a new certificate only when there is none yet or the router ip changed
     if [ ! -s "$D/tls/panel.crt" ] || [ "$(cat "$D/tls/panel.ip" 2>/dev/null)" != "$XUI_TLS_IP" ]; then
@@ -63,20 +90,19 @@ if [ -f "$D/xui-tls.env" ]; then
         && mv "$D/tls/panel.key.new" "$D/tls/panel.key" && mv "$D/tls/panel.crt.new" "$D/tls/panel.crt" \
         && chmod 600 "$D/tls/panel.key" && echo "$XUI_TLS_IP" > "$D/tls/panel.ip"
     fi
-    if [ -s "$D/tls/panel.crt" ] && [ "$(cat "$D/tls/panel.ip" 2>/dev/null)" = "$XUI_TLS_IP" ] \
-      && xui_db "webCertFile=$D/tls/panel.crt" "webKeyFile=$D/tls/panel.key" "subCertFile=" "subKeyFile="; then
-      echo "xui-tls: panel https on for $XUI_TLS_IP"
-    else
-      echo "xui-tls: could not turn panel https on"
-    fi
+    [ -s "$D/tls/panel.crt" ] && [ "$(cat "$D/tls/panel.ip" 2>/dev/null)" = "$XUI_TLS_IP" ] \
+      && xui_tls_db self "$XUI_TLS_IP" "$XUI_TLS_SUBPORT" "$XUI_TLS_PROXY" "$D/tls/panel.crt" "$D/tls/panel.key" \
+      && OK="xui-tls: panel https on (self-signed) for $XUI_TLS_IP"
+  elif [ "$XUI_TLS" = "proxy" ] && [ -n "$XUI_TLS_IP" ] && [ -n "$XUI_TLS_PROXY" ]; then
+    xui_tls_db proxy "$XUI_TLS_IP" "$XUI_TLS_SUBPORT" "$XUI_TLS_PROXY" "" "" \
+      && rm -rf "$D/tls" \
+      && OK="xui-tls: panel behind caddy, subscription links https://$XUI_TLS_IP:$XUI_TLS_SUBPORT"
   elif [ "$XUI_TLS" = "off" ]; then
-    if [ ! -f "$D/x-ui.db" ] || xui_db "webCertFile=" "webKeyFile=" "subCertFile=" "subKeyFile="; then
-      rm -rf "$D/tls"
-      echo "xui-tls: panel https off"
-    else
-      echo "xui-tls: could not turn panel https off"
-    fi
+    { [ ! -f "$D/x-ui.db" ] || xui_tls_db off "$XUI_TLS_IP" "$XUI_TLS_SUBPORT" "$XUI_TLS_PROXY" "" ""; } \
+      && rm -rf "$D/tls" \
+      && OK="xui-tls: panel https off"
   fi
+  if [ -n "$OK" ]; then echo "$OK"; else echo "xui-tls: could not set tls mode $XUI_TLS"; fi
 fi
 
 exec /app/DockerEntrypoint.sh
