@@ -40,6 +40,21 @@
     :local bh [:len [/ip route find where routing-table=$1 active blackhole]]
     :return ($all > $bh)
   }
+  # run a command built at run time; commands whose syntax differs between versions go
+  # through this, so an unknown parameter does not break /import of the whole file
+  :local run do={
+    :local ok true
+    :do { :local f [:parse $1]; $f } on-error={ :set ok false }
+    :return $ok
+  }
+  # older versions have a status string instead of the running flag
+  :local ctRunning do={
+    :local r false
+    :do { :set r [/container get $1 running] } on-error={
+      :do { :local st [:tostr [/container get $1 status]]; :set r ($st = "running" || $st = "stopping") } on-error={}
+    }
+    :return $r
+  }
 
   :if ([:len $cmd] = 0 || $cmd = "help") do={
     :put "\$xui list"
@@ -50,6 +65,8 @@
     :put "\$xui port del <port>"
     :put "\$xui install                   (checklist only, changes nothing)"
     :put "\$xui install apply             (creates only the ADD items of the checklist)"
+    :put "\$xui uninstall                 (lists what would be removed, changes nothing)"
+    :put "\$xui uninstall apply           (removes everything xui made; panel data is kept)"
     :return ""
   }
 
@@ -255,13 +272,6 @@
     :if ([:len $sub] > 0 && $sub != "apply") do={ :error "usage: \$xui install [apply]" }
     # print only in the check pass
     :local out do={ :if ($1 != "apply") do={ :put $2 } }
-    # run a command built at run time; commands whose syntax differs between versions go
-    # through this, so an unknown parameter does not break /import of the whole file
-    :local run do={
-      :local ok true
-      :do { :local f [:parse $1]; $f } on-error={ :set ok false }
-      :return $ok
-    }
 
     :foreach pass in={"check";"apply"} do={
       :local nAdd 0
@@ -584,6 +594,143 @@
         :return ""
       }
     }
+  }
+
+  # ---- uninstall ----
+  # without "apply": only lists. Order: ports, then stop the container, then its rules,
+  # so the container never sends traffic without the xui rules (it would leave via main).
+  :if ($cmd = "uninstall") do={
+    :if ([:len $sub] > 0 && $sub != "apply") do={ :error "usage: \$xui uninstall [apply]" }
+    :local ap ($sub = "apply")
+    :local tag "DEL   "
+    :if ($ap) do={ :set tag "DONE  "; :put "xui uninstall apply:" } else={ :put "xui uninstall (nothing is changed):" }
+    :local n 0
+
+    # 1. user ports: new connections stop here
+    :local pr [/ip firewall nat find where comment~"^xui:port="]
+    :foreach r in=$pr do={ :put ("  " . $tag . "nat " . [/ip firewall nat get $r comment] . " " . [/ip firewall nat get $r protocol]) }
+    :if ($ap && [:len $pr] > 0) do={ /ip firewall nat remove $pr }
+    :set n ($n + [:len $pr])
+
+    # 2. the container on the xui veth. Made by install (veth has comment xui:veth): stop and remove.
+    #    Made by hand: only stop it and set start-on-boot=no.
+    :local own ([:len [/interface veth find where name=$veth comment="xui:veth"]] > 0)
+    :foreach c in=[/container find where interface=$veth] do={
+      :local cn [/container get $c name]
+      :local rd [:tostr [/container get $c root-dir]]
+      :if ($ap) do={
+        :do { /container stop $c } on-error={}
+        :local i 0
+        :while ([$ctRunning $c] && $i < 30) do={ :delay 2s; :set i ($i + 1) }
+        :if ([$ctRunning $c]) do={ :error ("container " . $cn . " did not stop in 60s; nothing else was changed. Stop it by hand and run \$xui uninstall apply again") }
+        :put ("  DONE  container " . $cn . " stopped")
+        :if ($own) do={
+          /container remove $c
+          :set i 0
+          :while ([:len [/container find where name=$cn]] > 0 && $i < 30) do={ :delay 2s; :set i ($i + 1) }
+          :put ("  DONE  container " . $cn . " removed (root-dir " . $rd . ")")
+        } else={
+          /container set $c start-on-boot=no
+          :put ("  DONE  container " . $cn . " start-on-boot=no (not made by xui, so it is kept)")
+        }
+      } else={
+        :if ($own) do={
+          :put ("  DEL   container " . $cn . " (stopped, then removed; root-dir " . $rd . ")")
+        } else={
+          :put ("  STOP  container " . $cn . ": not made by xui, so it is only stopped and start-on-boot=no is set")
+          :put  "        (without the xui rules its traffic would leave via main)"
+        }
+      }
+      :set n ($n + 1)
+    }
+    # env and mount lists made by install (RouterOS 7.20+ list=, older name=). The panel data folder is kept.
+    :if ($own) do={
+      :local ms ""
+      :foreach q in={"list";"name"} do={
+        :if ([:len $ms] = 0) do={
+          :do { :local f [:parse (":return [/container mounts get ([find where " . $q . "=xui]->0) src]")]; :set ms [:tostr [$f]] } on-error={}
+        }
+      }
+      :if ([:len $ms] > 0) do={ :put ("  KEEP  panel data folder " . $ms . " (delete it with /file remove if you do not need it)") }
+      :put ("  " . $tag . "container envs and mounts named xui")
+      :if ($ap) do={
+        :foreach m in={"envs";"mounts"} do={
+          :foreach q in={"list";"name"} do={ [$run ("/container " . $m . " remove [find where " . $q . "=xui]")] }
+        }
+      }
+    }
+
+    # 3. rules. All have a comment that starts with xui:
+    :foreach r in=[/ip firewall mangle find where comment~"^xui:"] do={ :put ("  " . $tag . "mangle " . [/ip firewall mangle get $r comment]); :set n ($n + 1) }
+    :if ($ap) do={ /ip firewall mangle remove [find where comment~"^xui:"] }
+    :foreach r in=[/routing rule find where comment~"^xui:"] do={ :put ("  " . $tag . "routing rule " . [/routing rule get $r comment]); :set n ($n + 1) }
+    :if ($ap) do={ /routing rule remove [find where comment~"^xui:"] }
+    :foreach r in=[/ip route find where comment~"^xui:"] do={ :put ("  " . $tag . "route " . [/ip route get $r comment] . " via " . [:tostr [/ip route get $r gateway]]); :set n ($n + 1) }
+    :if ($ap) do={ /ip route remove [find where comment~"^xui:"] }
+    :foreach r in=[/ip firewall nat find where comment~"^xui:"] do={ :put ("  " . $tag . "nat " . [/ip firewall nat get $r comment]); :set n ($n + 1) }
+    :if ($ap) do={ /ip firewall nat remove [find where comment~"^xui:"] }
+    :foreach r in=[/ip firewall filter find where comment~"^xui:"] do={ :put ("  " . $tag . "filter " . [/ip firewall filter get $r comment]); :set n ($n + 1) }
+    :if ($ap) do={ /ip firewall filter remove [find where comment~"^xui:"] }
+
+    # 4. to-mgmt: removed only if install made it and no route without an xui: comment is left in it
+    :local mt [/routing table find where name="to-mgmt" comment="xui:mgmt"]
+    :if ([:len $mt] > 0) do={
+      :local left 0
+      :foreach r in=[/ip route find where routing-table="to-mgmt"] do={
+        :if ([:pick [:tostr [/ip route get $r comment]] 0 4] != "xui:") do={ :set left ($left + 1) }
+      }
+      :if ($left > 0) do={
+        :put ("  KEEP  table to-mgmt: it has " . $left . " routes that xui did not make")
+      } else={
+        :put ("  " . $tag . "table to-mgmt")
+        :if ($ap) do={ /routing table remove $mt }
+        :set n ($n + 1)
+      }
+    } else={
+      :if ([:len [/routing table find where name="to-mgmt"]] > 0) do={ :put "  KEEP  table to-mgmt (not made by xui)" }
+    }
+
+    # 5. veth and bridge, only the ones install made
+    :foreach v in=[/interface veth find where comment="xui:veth"] do={
+      :local vn [/interface veth get $v name]
+      :put ("  " . $tag . "veth " . $vn)
+      :if ($ap) do={
+        /interface bridge port remove [find where interface=$vn]
+        /interface veth remove $v
+      }
+      :set n ($n + 1)
+    }
+    :foreach a in=[/ip address find where comment="xui:bridge"] do={
+      :put ("  " . $tag . "ip address " . [/ip address get $a address] . " on " . [/ip address get $a interface])
+      :set n ($n + 1)
+    }
+    :if ($ap) do={ /ip address remove [find where comment="xui:bridge"] }
+    :foreach b in=[/interface bridge find where comment="xui:bridge"] do={
+      :local bn [/interface bridge get $b name]
+      :local other 0
+      :foreach p in=[/interface bridge port find where bridge=$bn] do={
+        :if ([:tostr [/interface bridge port get $p comment]] != "xui:veth") do={ :set other ($other + 1) }
+      }
+      :if ($other > 0) do={
+        :put ("  KEEP  bridge " . $bn . ": it has " . $other . " ports that xui did not add")
+      } else={
+        :put ("  " . $tag . "bridge " . $bn)
+        :if ($ap) do={ /interface bridge remove $b }
+        :set n ($n + 1)
+      }
+    }
+    :if (!$own && [:len [/interface veth find where name=$veth]] > 0) do={ :put ("  KEEP  veth " . $veth . " and its bridge (not made by xui)") }
+
+    # ---- end ----
+    :if ($n = 0) do={ :put "nothing to remove." }
+    :if (!$ap) do={
+      :put ("result: " . $n . " items. Nothing was changed.")
+      :if ($n > 0) do={ :put "to remove them: \$xui uninstall apply   (take a backup first: /export file=before-xui-uninstall)" }
+    } else={
+      :put "uninstall finished. To remove the script itself too:"
+      :put "  /system scheduler remove [find name=xui-load]; /file remove xui.rsc; /system script environment remove [find name=xui]"
+    }
+    :return ""
   }
 
   :error ("unknown command; try: \$xui help")
