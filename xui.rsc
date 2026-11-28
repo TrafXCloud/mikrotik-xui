@@ -579,9 +579,10 @@
       } else={
         :if (($sn->0) = ($keep->0)) do={ $out $pass "  OK    nat xui:keep-client-ip is the first srcnat rule" } else={ :put "  WARN  nat xui:keep-client-ip is not the first srcnat rule"; :set nWarn ($nWarn + 1) }
       }
-      # hairpin: a VPN user opening the panel on the router's public ip comes from the container
+      # hairpin: an xui user opening the panel on the router's public ip comes from the container
       # (172.17.0.x -> router ip:2053). The dstnat rules xui:hairpin-panel/-sub below send it to the
       # panel; this masquerade makes the panel answer through the router, not straight to .x
+      # (users of the router's own VPNs need no masquerade: the panel answers via its gateway)
       :local hp [/ip firewall nat find where comment="xui:hairpin"]
       :if ([:len $hp] = 0) do={
         :if ($pass = "apply") do={
@@ -630,12 +631,18 @@
             } else={ :put ("  ADD   nat " . $c . ": " . $wanDet . ":" . $pub . " -> " . $panelIp . ":" . $inner); :set nAdd ($nAdd + 1) }
           }
         }
-        # the same port for VPN users: from the container to any router ip (no fixed public ip)
+        # the same port from anywhere but the WAN: xui users (from the container) and the router's
+        # own VPN/LAN users (wireguard, ppp) opening the router's public ip. No fixed public ip in it.
         :local hc ("xui:hairpin-" . [:pick $c 4 [:len $c]])
-        :if ([:len [/ip firewall nat find where comment=$hc]] > 0) do={ $out $pass ("  OK    nat " . $hc) } else={
+        :local hr [/ip firewall nat find where comment=$hc]
+        :if ([:len $hr] > 0) do={
+          :if ([:len [:tostr [/ip firewall nat get ($hr->0) src-address]]] = 0) do={ $out $pass ("  OK    nat " . $hc) } else={
+            :put ("  WARN  nat " . $hc . " is limited to a source address (older xui); fix: /ip firewall nat unset [find comment=\"" . $hc . "\"] src-address"); :set nWarn ($nWarn + 1)
+          }
+        } else={
           :if ($pass = "apply") do={
-            /ip firewall nat add chain=dstnat src-address=$net dst-address-type=local protocol=tcp dst-port=$pub action=dst-nat to-addresses=$panelIp to-ports=$inner comment=$hc
-            :put ("  DONE  nat " . $hc . ": " . $net . " -> router:" . $pub . " -> " . $panelIp . ":" . $inner)
+            /ip firewall nat add chain=dstnat dst-address-type=local protocol=tcp dst-port=$pub action=dst-nat to-addresses=$panelIp to-ports=$inner comment=$hc
+            :put ("  DONE  nat " . $hc . ": router:" . $pub . " from inside (VPN, LAN) -> " . $panelIp . ":" . $inner)
           } else={ :put ("  ADD   nat " . $hc . " (" . $c . " port from inside the VPN)"); :set nAdd ($nAdd + 1) }
         }
       }
@@ -701,8 +708,9 @@
           :put "     and set the xray template: https://github.com/TrafXCloud/mikrotik-xui/blob/main/xray-template.json"
         }
         :if ($login = "kept") do={ :put "     login and xray template are the old ones (panel data was kept)" }
-        :put "  2. :global xui; \$xui table add <routing table>      (one per tunnel; the first one also carries the panel and dns)"
-        :put "  3. :global xui; \$xui port add <port> <table>, then create the inbound on that port in the panel"
+        :if ([:len $tables] = 0) do={ :put "  2. :global xui; \$xui table add <routing table>      (one per tunnel; the first one also carries the panel and dns)" }
+        :if ([:len $portTable] = 0) do={ :put "  3. :global xui; \$xui port add <port> <table>, then create the inbound on that port in the panel" }
+        :if ([:len $tables] > 0 && [:len $portTable] > 0) do={ :put "  2. see your tables and ports: :global xui; \$xui list" }
         :return ""
       }
     }
