@@ -963,6 +963,13 @@
         :if (![$run ("/container envs add list=" . $caddyName . " key=" . $k . " value=\"" . $v . "\"")]) do={ [$run ("/container envs add name=" . $caddyName . " key=" . $k . " value=\"" . $v . "\"")] }
       }
       :if (![$run ("/container mounts add list=" . $caddyName . " src=\"" . $cdir . "/etc\" dst=/etc/caddy")]) do={ [$run ("/container mounts add name=" . $caddyName . " src=\"" . $cdir . "/etc\" dst=/etc/caddy")] }
+      # port 80 to Caddy before it starts: its first try comes at once, and without this rule
+      # Let's Encrypt reaches the router's own www service (404) and Caddy waits a minute to retry
+      :if ([:len [/ip firewall nat find where comment="xui:acme"]] = 0) do={
+        /ip firewall nat add chain=dstnat in-interface=$wan dst-address-type=local protocol=tcp dst-port=80 action=dst-nat to-addresses=$caddyIp to-ports=80 comment="xui:acme"
+        :put ("  DONE  nat xui:acme: " . $wan . ":80 -> " . $caddyIp . ":80 (Let's Encrypt check)")
+      }
+      :foreach s in=[/ip service find where name=www !disabled port=80] do={ :put "  NOTE  Webfig (www) on port 80 no longer opens from the WAN: Caddy has that port there" }
       :local cc [/container find where name=$caddyName]
       :if ([:len $cc] = 0) do={
         :local cAdd ("/container add name=" . $caddyName . " remote-image=" . $caddyImage . " interface=" . $caddyVeth . " root-dir=\"" . $cdir . "/root\" start-on-boot=yes logging=yes")
@@ -987,11 +994,6 @@
       }
       :if (!$up) do={ :error ("container " . $caddyName . " is not running after 5 minutes; check /container print and /log print where topics~\"container\". The panel was not changed.") }
       :put ("  DONE  container " . $caddyName . " is running")
-      :if ([:len [/ip firewall nat find where comment="xui:acme"]] = 0) do={
-        /ip firewall nat add chain=dstnat in-interface=$wan dst-address-type=local protocol=tcp dst-port=80 action=dst-nat to-addresses=$caddyIp to-ports=80 comment="xui:acme"
-        :put ("  DONE  nat xui:acme: " . $wan . ":80 -> " . $caddyIp . ":80 (Let's Encrypt check)")
-      }
-      :foreach s in=[/ip service find where name=www !disabled port=80] do={ :put "  NOTE  Webfig (www) on port 80 no longer opens from the WAN: Caddy has that port there" }
       :put "        waiting for the Let's Encrypt certificate (up to 2 minutes)..."
       :local got false
       :for j from=1 to=40 do={
