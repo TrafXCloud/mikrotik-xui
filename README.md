@@ -25,6 +25,19 @@
 /system scheduler add name=xui-load start-time=startup on-event="/import file-name=xui.rsc"
 ```
 
+## راه‌اندازی روی روتر
+اول ببینید چه چیزهایی هست و چه چیزهایی ساخته می‌شود (هیچ چیزی تغییر نمی‌کند):
+
+```
+:global xui; $xui install
+```
+
+اگر هشداری (`WARN`) نبود، موارد `ADD` را بسازید (بریج، veth، کانتینر 3x-ui، NAT، mangle و filter با comment `xui:`):
+
+```
+:global xui; $xui install apply
+```
+
 ## استفاده
 فهرست دستورها:
 
