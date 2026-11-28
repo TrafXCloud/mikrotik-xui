@@ -755,18 +755,25 @@
     :foreach r in=[/ip firewall filter find where comment~"^xui:"] do={ :put ("  " . $tag . "filter " . [/ip firewall filter get $r comment] . " (" . [/ip firewall filter get $r action] . ")"); :set n ($n + 1) }
     :if ($ap) do={ /ip firewall filter remove [find where comment~"^xui:"] }
 
-    # 4. to-mgmt: removed only if install made it and no route without an xui: comment is left in it
+    # 4. to-mgmt: removed only if install made it and no route without an xui: comment is left in it.
+    #    Blackholes do not count: kill-switch scripts add one to every table; they go with the table.
     :local mt [/routing table find where name="to-mgmt" comment="xui:mgmt"]
     :if ([:len $mt] > 0) do={
       :local left 0
-      :foreach r in=[/ip route find where routing-table="to-mgmt"] do={
+      :foreach r in=[/ip route find where routing-table="to-mgmt" !blackhole] do={
         :if ([:pick [:tostr [/ip route get $r comment]] 0 4] != "xui:") do={ :set left ($left + 1) }
       }
       :if ($left > 0) do={
         :put ("  KEEP  table to-mgmt: it has " . $left . " routes that xui did not make")
       } else={
-        :put ("  " . $tag . "table to-mgmt")
-        :if ($ap) do={ /routing table remove $mt }
+        :local nbh [:len [/ip route find where routing-table="to-mgmt" blackhole]]
+        :do { :set nbh ($nbh + [:len [/ipv6 route find where routing-table="to-mgmt" blackhole]]) } on-error={}
+        :if ($nbh > 0) do={ :put ("  " . $tag . "table to-mgmt and its " . $nbh . " blackhole routes") } else={ :put ("  " . $tag . "table to-mgmt") }
+        :if ($ap) do={
+          /ip route remove [find where routing-table="to-mgmt" blackhole]
+          :do { /ipv6 route remove [find where routing-table="to-mgmt" blackhole] } on-error={}
+          /routing table remove $mt
+        }
         :set n ($n + 1)
       }
     } else={
