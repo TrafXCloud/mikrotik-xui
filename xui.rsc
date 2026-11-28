@@ -562,7 +562,11 @@
 
       # nat
       :local keep [/ip firewall nat find where comment="xui:keep-client-ip"]
-      :local sn [/ip firewall nat find where chain=srcnat !dynamic]
+      # srcnat rules in order; xui:hairpin may stand above xui:keep-client-ip
+      :local sn ({})
+      :foreach r in=[/ip firewall nat find where chain=srcnat !dynamic] do={
+        :if ([:tostr [/ip firewall nat get $r comment]] != "xui:hairpin") do={ :set sn ($sn, $r) }
+      }
       :if ([:len $keep] = 0) do={
         :if ($pass = "apply") do={
           :if ([:len $sn] > 0) do={
@@ -574,6 +578,28 @@
         } else={ :put "  ADD   nat xui:keep-client-ip (first srcnat rule)"; :set nAdd ($nAdd + 1) }
       } else={
         :if (($sn->0) = ($keep->0)) do={ $out $pass "  OK    nat xui:keep-client-ip is the first srcnat rule" } else={ :put "  WARN  nat xui:keep-client-ip is not the first srcnat rule"; :set nWarn ($nWarn + 1) }
+      }
+      # hairpin: a VPN user opening the panel on the router's public ip comes from the container
+      # (172.17.0.x -> router ip:2053). The dstnat rules xui:hairpin-panel/-sub below send it to the
+      # panel; this masquerade makes the panel answer through the router, not straight to .x
+      :local hp [/ip firewall nat find where comment="xui:hairpin"]
+      :if ([:len $hp] = 0) do={
+        :if ($pass = "apply") do={
+          :local k [/ip firewall nat find where comment="xui:keep-client-ip"]
+          /ip firewall nat add chain=srcnat src-address=$net dst-address=$panelIp connection-nat-state=dstnat action=masquerade comment="xui:hairpin" place-before=($k->0)
+          :put "  DONE  nat xui:hairpin (above xui:keep-client-ip)"
+        } else={ :put "  ADD   nat xui:hairpin (panel from inside the VPN)"; :set nAdd ($nAdd + 1) }
+      } else={
+        :local iH -1
+        :local iK -1
+        :local i 0
+        :foreach r in=[/ip firewall nat find where chain=srcnat !dynamic] do={
+          :local c [:tostr [/ip firewall nat get $r comment]]
+          :if ($c = "xui:hairpin") do={ :set iH $i }
+          :if ($c = "xui:keep-client-ip") do={ :set iK $i }
+          :set i ($i + 1)
+        }
+        :if ($iK < 0 || $iH < $iK) do={ $out $pass "  OK    nat xui:hairpin" } else={ :put "  WARN  nat xui:hairpin must be above xui:keep-client-ip"; :set nWarn ($nWarn + 1) }
       }
       :if ([:len [/ip firewall nat find where comment="xui:masquerade"]] > 0) do={ $out $pass "  OK    nat xui:masquerade" } else={
         :if ($pass = "apply") do={
@@ -591,7 +617,11 @@
           $out $pass ("  OK    nat " . $c . ": " . [/ip firewall nat get $r in-interface] . ":" . [/ip firewall nat get $r dst-port] . " -> " . [/ip firewall nat get $r to-addresses] . ":" . [/ip firewall nat get $r to-ports])
           :if ([:len $wanDet] > 0 && [/ip firewall nat get $r in-interface] != $wanDet) do={ :put ("  WARN  " . $c . " in-interface is not the detected WAN " . $wanDet); :set nWarn ($nWarn + 1) }
         } else={
-          :if ([:len [/ip firewall nat find where chain=dstnat protocol=tcp dst-port=$pub]] > 0) do={
+          :local other 0
+          :foreach r in=[/ip firewall nat find where chain=dstnat protocol=tcp dst-port=$pub] do={
+            :if ([:pick [:tostr [/ip firewall nat get $r comment]] 0 12] != "xui:hairpin-") do={ :set other ($other + 1) }
+          }
+          :if ($other > 0) do={
             :put ("  WARN  another dstnat rule already uses tcp/" . $pub . "; change the " . $c . " port at the top of xui.rsc"); :set nWarn ($nWarn + 1)
           } else={
             :if ($pass = "apply") do={
@@ -599,6 +629,14 @@
               :put ("  DONE  nat " . $c . ": " . $wanDet . ":" . $pub . " -> " . $panelIp . ":" . $inner)
             } else={ :put ("  ADD   nat " . $c . ": " . $wanDet . ":" . $pub . " -> " . $panelIp . ":" . $inner); :set nAdd ($nAdd + 1) }
           }
+        }
+        # the same port for VPN users: from the container to any router ip (no fixed public ip)
+        :local hc ("xui:hairpin-" . [:pick $c 4 [:len $c]])
+        :if ([:len [/ip firewall nat find where comment=$hc]] > 0) do={ $out $pass ("  OK    nat " . $hc) } else={
+          :if ($pass = "apply") do={
+            /ip firewall nat add chain=dstnat src-address=$net dst-address-type=local protocol=tcp dst-port=$pub action=dst-nat to-addresses=$panelIp to-ports=$inner comment=$hc
+            :put ("  DONE  nat " . $hc . ": " . $net . " -> router:" . $pub . " -> " . $panelIp . ":" . $inner)
+          } else={ :put ("  ADD   nat " . $hc . " (" . $c . " port from inside the VPN)"); :set nAdd ($nAdd + 1) }
         }
       }
 
