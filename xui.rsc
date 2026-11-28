@@ -1162,6 +1162,8 @@
           :do { :local f [:parse (":return [/container mounts get ([find where " . $q . "=xui]->0) src]")]; :set ms [:tostr [$f]] } on-error={}
         }
       }
+      # mount src may start with "/", /file names do not
+      :if ([:pick $ms 0 1] = "/") do={ :set ms [:pick $ms 1 [:len $ms]] }
       :if ([:len $ms] > 0) do={ :put ("  KEEP  panel data folder " . $ms . " (to start over with a new login: /file remove \"" . $ms . "\")") }
       :put ("  " . $tag . "container envs and mounts named xui")
       :if ($ap) do={
