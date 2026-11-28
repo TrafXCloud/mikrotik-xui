@@ -698,9 +698,14 @@
         :if ([$ctRunning $c]) do={ :error ("container " . $cn . " did not stop in 60s; nothing else was changed. Stop it by hand and run \$xui uninstall apply again") }
         :put ("  DONE  container " . $cn . " stopped")
         :if ($own) do={
-          /container remove $c
+          # "stopped" above can come while it is still stopping: retry the remove
           :set i 0
-          :while ([:len [/container find where name=$cn]] > 0 && $i < 30) do={ :delay 2s; :set i ($i + 1) }
+          :while ([:len [/container find where name=$cn]] > 0 && $i < 30) do={
+            :do { /container remove [find where name=$cn] } on-error={}
+            :if ([:len [/container find where name=$cn]] > 0) do={ :delay 2s }
+            :set i ($i + 1)
+          }
+          :if ([:len [/container find where name=$cn]] > 0) do={ :error ("container " . $cn . " could not be removed in 60s; nothing else was changed. Run \$xui uninstall apply again") }
           :put ("  DONE  container " . $cn . " removed (root-dir " . $rd . ")")
         } else={
           /container set $c start-on-boot=no
