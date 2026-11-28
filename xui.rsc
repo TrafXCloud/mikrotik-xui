@@ -408,10 +408,15 @@
         }
         :local internal false
         :if ([:len $base] = 0) do={
+          # only a mounted, writable ext4/btrfs disk (not a cd-rom, iso or fat usb stick)
           :foreach d in=[/disk find] do={
-            :local sl ""
-            :do { :set sl [:tostr [/disk get $d slot]] } on-error={}
-            :if ([:len $base] = 0 && [:len $sl] > 0) do={ :set base ($sl . "/containers") }
+            :local mp ""
+            :local fs ""
+            :local ro ""
+            :do { :set mp [:tostr [/disk get $d mount-point]] } on-error={}
+            :do { :set fs [:tostr [/disk get $d fs]] } on-error={}
+            :do { :set ro [:tostr [/disk get $d mount-read-only]] } on-error={}
+            :if ([:len $base] = 0 && [:len $mp] > 0 && ($fs = "ext4" || $fs = "btrfs") && $ro != "true" && $ro != "yes") do={ :set base ($mp . "/containers") }
           }
         }
         :if ([:len $base] = 0) do={ :set base "containers"; :set internal true }
@@ -428,6 +433,10 @@
           } else={
             :if ($pass = "apply") do={
               :local tz [:tostr [/system clock get time-zone-name]]
+              # lists left by an earlier install that stopped half way (no container uses them: it does not exist)
+              :foreach m in={"envs";"mounts"} do={
+                :foreach q in={"list";"name"} do={ [$run ("/container " . $m . " remove [find where " . $q . "=xui]")] }
+              }
               # RouterOS 7.20+ names env/mount lists with list=, older versions with name=
               :if (![$run ("/container envs add list=xui key=TZ value=\"" . $tz . "\"")]) do={ [$run ("/container envs add name=xui key=TZ value=\"" . $tz . "\"")] }
               :if (![$run ("/container mounts add list=xui src=\"" . $dataDir . "\" dst=/etc/x-ui")]) do={ [$run ("/container mounts add name=xui src=\"" . $dataDir . "\" dst=/etc/x-ui")] }
