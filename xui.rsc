@@ -661,15 +661,19 @@
     }
 
     # 3. rules. All have a comment that starts with xui:
-    :foreach r in=[/ip firewall mangle find where comment~"^xui:"] do={ :put ("  " . $tag . "mangle " . [/ip firewall mangle get $r comment]); :set n ($n + 1) }
+    :foreach r in=[/ip firewall mangle find where comment~"^xui:"] do={ :put ("  " . $tag . "mangle " . [/ip firewall mangle get $r comment] . " (" . [/ip firewall mangle get $r action] . ")"); :set n ($n + 1) }
     :if ($ap) do={ /ip firewall mangle remove [find where comment~"^xui:"] }
     :foreach r in=[/routing rule find where comment~"^xui:"] do={ :put ("  " . $tag . "routing rule " . [/routing rule get $r comment]); :set n ($n + 1) }
     :if ($ap) do={ /routing rule remove [find where comment~"^xui:"] }
     :foreach r in=[/ip route find where comment~"^xui:"] do={ :put ("  " . $tag . "route " . [/ip route get $r comment] . " via " . [:tostr [/ip route get $r gateway]]); :set n ($n + 1) }
     :if ($ap) do={ /ip route remove [find where comment~"^xui:"] }
-    :foreach r in=[/ip firewall nat find where comment~"^xui:"] do={ :put ("  " . $tag . "nat " . [/ip firewall nat get $r comment]); :set n ($n + 1) }
+    # port rules were listed (and with apply removed) in step 1
+    :foreach r in=[/ip firewall nat find where comment~"^xui:"] do={
+      :local c [/ip firewall nat get $r comment]
+      :if ([:pick $c 0 9] != "xui:port=") do={ :put ("  " . $tag . "nat " . $c); :set n ($n + 1) }
+    }
     :if ($ap) do={ /ip firewall nat remove [find where comment~"^xui:"] }
-    :foreach r in=[/ip firewall filter find where comment~"^xui:"] do={ :put ("  " . $tag . "filter " . [/ip firewall filter get $r comment]); :set n ($n + 1) }
+    :foreach r in=[/ip firewall filter find where comment~"^xui:"] do={ :put ("  " . $tag . "filter " . [/ip firewall filter get $r comment] . " (" . [/ip firewall filter get $r action] . ")"); :set n ($n + 1) }
     :if ($ap) do={ /ip firewall filter remove [find where comment~"^xui:"] }
 
     # 4. to-mgmt: removed only if install made it and no route without an xui: comment is left in it
