@@ -586,7 +586,7 @@
       :if ([:len $hp] = 0) do={
         :if ($pass = "apply") do={
           :local k [/ip firewall nat find where comment="xui:keep-client-ip"]
-          /ip firewall nat add chain=srcnat src-address=$net dst-address=$panelIp connection-nat-state=dstnat action=masquerade comment="xui:hairpin" place-before=($k->0)
+          /ip firewall nat add chain=srcnat src-address=$net dst-address=$panelIp action=masquerade comment="xui:hairpin" place-before=($k->0)
           :put "  DONE  nat xui:hairpin (above xui:keep-client-ip)"
         } else={ :put "  ADD   nat xui:hairpin (panel from inside the VPN)"; :set nAdd ($nAdd + 1) }
       } else={
@@ -677,8 +677,8 @@
       :if ($pass = "check") do={
         :put ("result: " . $nAdd . " to add, " . $nWarn . " warnings. Nothing was changed.")
         :if ($sub != "apply") do={
-          :if ($nAdd > 0 && $nWarn = 0) do={ :put "to create the ADD items: \$xui install apply" }
-          :if ($nWarn > 0) do={ :put "fix the warnings first, then run \$xui install again" }
+          :if ($nAdd > 0 && $nWarn = 0) do={ :put "to create the ADD items: :global xui; \$xui install apply" }
+          :if ($nWarn > 0) do={ :put "fix the warnings first, then run :global xui; \$xui install again" }
           :return ""
         }
         :if ($nWarn > 0) do={ :error "install apply refused: fix the warnings first" }
@@ -853,7 +853,7 @@
     :if ($n = 0) do={ :put "nothing to remove." }
     :if (!$ap) do={
       :put ("result: " . $n . " items. Nothing was changed.")
-      :if ($n > 0) do={ :put "to remove them: \$xui uninstall apply   (take a backup first: /export file=before-xui-uninstall)" }
+      :if ($n > 0) do={ :put "to remove them: :global xui; \$xui uninstall apply   (take a backup first: /export file=before-xui-uninstall)" }
     } else={
       :put "uninstall finished. To remove the script itself too:"
       :put "  /system scheduler remove [find name=xui-load]; /file remove xui.rsc; /system script environment remove [find name=xui]"
