@@ -94,9 +94,12 @@
   }
   # ips on the veth, without /prefix
   :local vips ({})
-  :foreach a in=[/interface veth get [find where name=$veth] address] do={
-    :local s [:find $a "/"]
-    :if ([:typeof $s] = "num") do={ :set vips ($vips, [:pick $a 0 $s]) } else={ :set vips ($vips, $a) }
+  # (no veth yet on a fresh router: then vips stays empty)
+  :foreach vi in=[/interface veth find where name=$veth] do={
+    :foreach a in=[/interface veth get $vi address] do={
+      :local s [:find $a "/"]
+      :if ([:typeof $s] = "num") do={ :set vips ($vips, [:pick $a 0 $s]) } else={ :set vips ($vips, $a) }
+    }
   }
   # WAN = in-interface of the xui:panel rule (install creates it on the detected WAN)
   :local wan ""
