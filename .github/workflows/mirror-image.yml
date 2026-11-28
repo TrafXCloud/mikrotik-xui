@@ -1,0 +1,36 @@
+# Copy the 3x-ui image (all architectures) from Docker Hub to ghcr.io/trafxcloud/3x-ui,
+# so routers can pull it from ghcr. Run by hand with the upstream version.
+name: mirror 3x-ui image
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "bigbugcc/3x-ui tag, e.g. 3.11.0"
+        required: true
+        default: "3.11.0"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: copy
+        env:
+          V: ${{ inputs.version }}
+        run: |
+          docker buildx imagetools create \
+            --annotation "index:org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+            --annotation "index:org.opencontainers.image.description=3x-ui (bigbugcc/3x-ui ${V}) for mikrotik-xui" \
+            -t "ghcr.io/trafxcloud/3x-ui:${V}" \
+            "docker.io/bigbugcc/3x-ui:${V}"
+          docker buildx imagetools inspect "ghcr.io/trafxcloud/3x-ui:${V}"

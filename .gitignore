@@ -3,3 +3,6 @@
 !.gitignore
 !README.md
 !xui.rsc
+!.github/
+!.github/workflows/
+!.github/workflows/*.yml
