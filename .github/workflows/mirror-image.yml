@@ -1,12 +1,23 @@
-# Copy the 3x-ui image (all architectures) from Docker Hub to ghcr.io/trafxcloud/3x-ui,
-# so routers can pull it from ghcr. Run by hand with the upstream version.
-name: mirror 3x-ui image
+# Copy an image (all architectures) from Docker Hub to ghcr.io/trafxcloud/<name>,
+# so routers can pull it from ghcr (Docker Hub refuses Iranian IPs). Run by hand.
+#   3x-ui: image=bigbugcc/3x-ui name=3x-ui version=3.11.0
+#   caddy: image=library/caddy  name=caddy version=2.11.9
+# A new ghcr package starts private: make it public once in the package settings.
+name: mirror image
 
 on:
   workflow_dispatch:
     inputs:
+      image:
+        description: "Docker Hub image, e.g. bigbugcc/3x-ui or library/caddy"
+        required: true
+        default: "bigbugcc/3x-ui"
+      name:
+        description: "name under ghcr.io/trafxcloud/, e.g. 3x-ui or caddy"
+        required: true
+        default: "3x-ui"
       version:
-        description: "bigbugcc/3x-ui tag, e.g. 3.11.0"
+        description: "tag, e.g. 3.11.0"
         required: true
         default: "3.11.0"
 
@@ -26,11 +37,14 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: copy
         env:
+          IMG: ${{ inputs.image }}
+          NAME: ${{ inputs.name }}
           V: ${{ inputs.version }}
         run: |
+          case "$NAME" in *[!a-z0-9._-]*|"") echo "bad name: $NAME"; exit 1 ;; esac
           docker buildx imagetools create \
             --annotation "index:org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
-            --annotation "index:org.opencontainers.image.description=3x-ui (bigbugcc/3x-ui ${V}) for mikrotik-xui" \
-            -t "ghcr.io/trafxcloud/3x-ui:${V}" \
-            "docker.io/bigbugcc/3x-ui:${V}"
-          docker buildx imagetools inspect "ghcr.io/trafxcloud/3x-ui:${V}"
+            --annotation "index:org.opencontainers.image.description=${NAME} (${IMG}:${V}) for mikrotik-xui" \
+            -t "ghcr.io/trafxcloud/${NAME}:${V}" \
+            "docker.io/${IMG}:${V}"
+          docker buildx imagetools inspect "ghcr.io/trafxcloud/${NAME}:${V}"
