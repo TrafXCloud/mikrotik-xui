@@ -8,7 +8,8 @@
 #   /system scheduler add name=xui-load start-time=startup on-event="/import file-name=xui.rsc"
 # Use:
 #   $xui help
-# (if the console says the variable is unknown: :global xui; $xui help)
+# In the terminal start every line with ":global xui;" (without it $xui silently does nothing):
+#   :global xui; $xui help
 
 :global xui do={
   # ---- router settings ----
@@ -207,7 +208,7 @@
         }
       }
     }
-    :put ("next: \$xui port add <port> " . $t)
+    :put ("next: :global xui; \$xui port add <port> " . $t)
     :return ""
   }
 
@@ -662,8 +663,8 @@
           :put "     and set the xray template: https://github.com/TrafXCloud/mikrotik-xui/blob/main/xray-template.json"
         }
         :if ($login = "kept") do={ :put "     login and xray template are the old ones (panel data was kept)" }
-        :put "  2. \$xui table add <routing table>      (one per tunnel; the first one also carries the panel and dns)"
-        :put "  3. \$xui port add <port> <table>, then create the inbound on that port in the panel"
+        :put "  2. :global xui; \$xui table add <routing table>      (one per tunnel; the first one also carries the panel and dns)"
+        :put "  3. :global xui; \$xui port add <port> <table>, then create the inbound on that port in the panel"
         :return ""
       }
     }
