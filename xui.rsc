@@ -68,6 +68,8 @@
     :put "\$xui port del <port>"
     :put "\$xui install                   (checklist only, changes nothing)"
     :put "\$xui install apply [password] (creates only the ADD items; panel user trafx, random password if none)"
+    :put "\$xui tls                       (panel https status)"
+    :put "\$xui tls apply | off           (self-signed https for the panel; restarts the container)"
     :put "\$xui uninstall                 (lists what would be removed, changes nothing)"
     :put "\$xui uninstall apply           (removes everything xui made; panel data is kept)"
     :return ""
@@ -714,6 +716,117 @@
         :return ""
       }
     }
+  }
+
+  # ---- tls ----
+  # self-signed https for the panel. The router only writes xui-tls.env (on/off and its public ip)
+  # into the data folder and restarts the container; xui-init.sh makes the key inside the container,
+  # so the key never passes through the router or its log. Subscription stays http.
+  :if ($cmd = "tls") do={
+    :if ([:len $sub] > 0 && $sub != "apply" && $sub != "off") do={ :error "usage: \$xui tls [apply|off]" }
+    :local cs [/container find where interface=$veth]
+    :if ([:len $cs] = 0) do={ :error ("no container on " . $veth . "; run \$xui install apply first") }
+    :local c ($cs->0)
+    :local ccmd ""
+    :do { :set ccmd [:tostr [/container get $c cmd]] } on-error={}
+    :if ([:typeof [:find $ccmd "xui-init.sh"]] != "num") do={ :error "this container was not made by \$xui install (it does not start xui-init.sh); set the certificate in the panel settings instead" }
+    :local dd ""
+    :foreach q in={"list";"name"} do={
+      :if ([:len $dd] = 0) do={
+        :do { :local f [:parse (":return [/container mounts get ([find where " . $q . "=xui]->0) src]")]; :set dd [:tostr [$f]] } on-error={}
+      }
+    }
+    :if ([:pick $dd 0 1] = "/") do={ :set dd [:pick $dd 1 [:len $dd]] }
+    :if ([:len $dd] = 0) do={ :error "no container mount named xui; cannot find the panel data folder" }
+    :local wip ""
+    :foreach a in=[/ip address find where interface=$wan] do={
+      :if ([:len $wip] = 0) do={ :local ad [:tostr [/ip address get $a address]]; :set wip [:pick $ad 0 [:find $ad "/"]] }
+    }
+    :if ([:len $wip] = 0) do={ :error "no ip on the WAN (in-interface of nat rule xui:panel); run \$xui install" }
+    # on = the certificate is in the data folder; its ip is in tls/panel.ip
+    :local cip ""
+    :foreach f in=[/file find where name=($dd . "/tls/panel.ip")] do={ :do { :set cip [:tostr [/file get $f contents]] } on-error={} }
+    :if ([:len $cip] > 0 && [:pick $cip ([:len $cip] - 1)] = "\n") do={ :set cip [:pick $cip 0 ([:len $cip] - 1)] }
+    :local on ([:len [/file find where name=($dd . "/tls/panel.crt")]] > 0)
+
+    :if ([:len $sub] = 0) do={
+      :if ($on) do={
+        :put ("panel: https://" . $wip . ":" . $panelPub . "  (self-signed certificate for " . $cip . ")")
+        :if ($cip != $wip) do={ :put "WARNING: the router ip changed; run :global xui; \$xui tls apply to make a new certificate" }
+        :put "to go back to http: :global xui; \$xui tls off"
+      } else={
+        :put ("panel: http://" . $wip . ":" . $panelPub . "  (no tls: the panel password crosses the internet unencrypted)")
+        :put "to turn https on: :global xui; \$xui tls apply"
+        :put "  (restarts the container: xui users are cut for about 10 seconds. The subscription port stays http)"
+      }
+      :return ""
+    }
+
+    # xui-init.sh in the data folder may be from before tls: get the current one. Download to a
+    # side name first, so a failed or stale (GitHub cache) download does not replace a working one.
+    :local isNew do={
+      :local ok false
+      :foreach f in=[/file find where name=$1] do={ :do { :set ok ([:typeof [:find [/file get $f contents] "xui-tls"]] = "num") } on-error={} }
+      :return $ok
+    }
+    :local initF ($dd . "/xui-init.sh")
+    :if (![$isNew $initF]) do={
+      :local tmpF ($dd . "/xui-init.sh.new")
+      :do { /file remove [find where name=$tmpF] } on-error={}
+      :do { :local r [/tool fetch url=($repo . "/xui-init.sh") dst-path=$tmpF as-value] } on-error={}
+      :delay 1s
+      :local good [$isNew $tmpF]
+      :do { /file remove [find where name=$tmpF] } on-error={}
+      :if (!$good) do={ :error "could not get the new xui-init.sh from GitHub (no internet, or GitHub still serves an old copy: try again in a few minutes). Nothing was changed." }
+      :do { :local r [/tool fetch url=($repo . "/xui-init.sh") dst-path=$initF as-value] } on-error={}
+      :delay 1s
+      :if (![$isNew $initF]) do={ :error ("could not replace " . $initF . "; nothing else was changed") }
+      :put "  DONE  xui-init.sh updated"
+    }
+
+    :local envF ($dd . "/xui-tls.env")
+    :do { /file remove [find where name=$envF] } on-error={}
+    :local body "XUI_TLS=\\\"off\\\"\\n"
+    :if ($sub = "apply") do={ :set body ("XUI_TLS=\\\"on\\\"\\nXUI_TLS_IP=\\\"" . $wip . "\\\"\\n") }
+    :if (![$run ("/file add name=\"" . $envF . "\" contents=\"" . $body . "\"")]) do={ :error ("could not write " . $envF) }
+    :put ("  DONE  " . $envF)
+
+    # restart; xui-init.sh logs "xui-tls: ..." on the way up (only new log lines count)
+    :local nLog [:len [/log find where message~"xui-tls: "]]
+    :local cn [/container get $c name]
+    :put ("        restarting container " . $cn . "...")
+    :do { /container stop $c } on-error={}
+    :local i 0
+    :while ([$ctRunning $c] && $i < 30) do={ :delay 2s; :set i ($i + 1) }
+    :if ([$ctRunning $c]) do={ :error ("container " . $cn . " did not stop in 60s; it applies tls on its next start") }
+    :local up false
+    :for j from=1 to=24 do={
+      :if (!$up) do={
+        :do { /container start $c } on-error={}
+        :delay 5s
+        :set up [$ctRunning $c]
+      }
+    }
+    :if (!$up) do={ :error ("container " . $cn . " is not running after 2 minutes; check /container print and /log print where topics~\"container\"") }
+    :local res ""
+    :for j from=1 to=30 do={
+      :if ([:len $res] = 0) do={
+        :local ls [/log find where message~"xui-tls: "]
+        :if ([:len $ls] > $nLog) do={ :set res [/log get ($ls->([:len $ls] - 1)) message] } else={ :delay 2s }
+      }
+    }
+    :put ("  DONE  container " . $cn . " is running")
+    :if ([:len $res] = 0) do={ :error "no xui-tls line in the log; see /log print where message~\"xui-\"" }
+    :if ([:typeof [:find $res "could not"]] = "num") do={ :error $res }
+    :put ("  OK    " . $res)
+    :if ($sub = "apply") do={
+      :put ("panel: https://" . $wip . ":" . $panelPub)
+      :put "  the browser warns once (self-signed certificate): Advanced, then Proceed / Accept the risk."
+      :put "  http:// no longer opens the panel. The subscription port stays http."
+    } else={
+      :put ("panel: http://" . $wip . ":" . $panelPub)
+    }
+    :return ""
   }
 
   # ---- uninstall ----
