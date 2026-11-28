@@ -190,6 +190,11 @@
     :put ("panel: " . $pm)
     # the to-mgmt copies are fixed gateways: they do not follow a later change of the table's route
     :local stale false
+    # to-mgmt routes made by hand (no "xui:mgmt=<table>" comment): the admin chose them; no warning for missing tables
+    :local manual false
+    :foreach r in=[/ip route find where routing-table="to-mgmt" !blackhole] do={
+      :if ([:pick [:tostr [/ip route get $r comment]] 0 9] != "xui:mgmt=") do={ :set manual true }
+    }
     :foreach t,ip in=$tables do={
       :local cur [$tableGw $t]
       :local mine [/ip route find where routing-table="to-mgmt" comment=("xui:mgmt=" . $t)]
@@ -197,7 +202,7 @@
         :local g [:tostr [/ip route get ($mine->0) gateway]]
         :if ([:len $cur] > 0 && $cur != $g) do={ :put ("WARNING: to-mgmt has " . $g . " for " . $t . ", but " . $t . " now goes via " . $cur); :set stale true }
       } else={
-        :if ([:len $cur] > 0 && ![$mgmtHas $cur]) do={ :put ("WARNING: to-mgmt has no route via " . $t . " (" . $cur . ")"); :set stale true }
+        :if (!$manual && [:len $cur] > 0 && ![$mgmtHas $cur]) do={ :put ("WARNING: to-mgmt has no route via " . $t . " (" . $cur . ")"); :set stale true }
       }
     }
     :if ($stale) do={ :put "fix: :global xui; \$xui table sync" }
@@ -213,6 +218,11 @@
     :if ([:len [/routing table find where name="to-mgmt"]] = 0) do={ :error "no to-mgmt table; run \$xui install" }
     :if ([:len $a3] > 0 && [:typeof ($tables->$a3)] = "nothing") do={ :error ("table " . $a3 . " is not in xui") }
     :local n 0
+    :local manual false
+    :foreach r in=[/ip route find where routing-table="to-mgmt" !blackhole] do={
+      :if ([:pick [:tostr [/ip route get $r comment]] 0 9] != "xui:mgmt=") do={ :set manual true }
+    }
+    :if ($manual) do={ :put "to-mgmt has routes made by hand: only the routes xui added are synced, none are added" }
     :foreach t,ip in=$tables do={
       :local cur [$tableGw $t]
       :local clear ($t = $a3)
@@ -226,7 +236,7 @@
           :set n ($n + 1)
         }
       } else={
-        :if ([:len $cur] > 0 && ![$mgmtHas $cur]) do={
+        :if (!$manual && [:len $cur] > 0 && ![$mgmtHas $cur]) do={
           :local maxd 0
           :foreach r in=[/ip route find where routing-table="to-mgmt" !blackhole] do={
             :local d [/ip route get $r distance]
