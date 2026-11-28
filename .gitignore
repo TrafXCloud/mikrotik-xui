@@ -1,8 +1,9 @@
-# public repo: only these files. DESIGN.md and xray-*.json stay local (router-specific).
+# public repo: only these files. DESIGN.md and the other xray-*.json stay local (router-specific).
 *
 !.gitignore
 !README.md
 !xui.rsc
+!xray-template.json
 !.github/
 !.github/workflows/
 !.github/workflows/*.yml
