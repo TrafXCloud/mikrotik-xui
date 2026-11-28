@@ -152,6 +152,16 @@
   # WAN = in-interface of the xui:panel rule (install creates it on the detected WAN)
   :local wan ""
   :foreach id in=[/ip firewall nat find where comment="xui:panel"] do={ :set wan [:tostr [/ip firewall nat get $id in-interface]] }
+  # public ports: the ones the router already uses win over the settings above (the settings come
+  # back to their defaults with every update of this file)
+  :foreach c in={"xui:panel";"xui:sub"} do={
+    :foreach id in=[/ip firewall nat find where comment=$c] do={
+      :local dp [:tostr [/ip firewall nat get $id dst-port]]
+      :if ([:len $dp] > 0 && [:typeof [:tonum $dp]] = "num") do={
+        :if ($c = "xui:panel") do={ :set panelPub $dp } else={ :set subPub $dp }
+      }
+    }
+  }
 
   # ---- list ----
   :if ($cmd = "list") do={
