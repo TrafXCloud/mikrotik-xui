@@ -4,6 +4,7 @@
 !README.md
 !xui.rsc
 !xray-template.json
+!xui-init.sh
 !.github/
 !.github/workflows/
 !.github/workflows/*.yml

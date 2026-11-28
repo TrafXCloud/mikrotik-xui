@@ -26,6 +26,8 @@
   :local panelIn "2053"
   :local subPub "2096"
   :local subIn "2096"
+  # install downloads xui-init.sh and xray-template.json from here
+  :local repo "https://raw.githubusercontent.com/TrafXCloud/mikrotik-xui/main"
 
   # args typed in the console arrive as num/ip types (9001, 172.17.0.3); keep everything as strings
   :local cmd [:tostr $1]
@@ -64,7 +66,7 @@
     :put "\$xui port move <port> <table>"
     :put "\$xui port del <port>"
     :put "\$xui install                   (checklist only, changes nothing)"
-    :put "\$xui install apply             (creates only the ADD items of the checklist)"
+    :put "\$xui install apply [password] (creates only the ADD items; panel user trafx, random password if none)"
     :put "\$xui uninstall                 (lists what would be removed, changes nothing)"
     :put "\$xui uninstall apply           (removes everything xui made; panel data is kept)"
     :return ""
@@ -272,9 +274,24 @@
   # pass "check": print the checklist. "install apply" then runs pass "apply",
   # which creates only the ADD items, and only if the check had no warnings.
   :if ($cmd = "install") do={
-    :if ([:len $sub] > 0 && $sub != "apply") do={ :error "usage: \$xui install [apply]" }
+    :if ([:len $sub] > 0 && $sub != "apply") do={ :error "usage: \$xui install [apply [password]]" }
     # print only in the check pass
     :local out do={ :if ($1 != "apply") do={ :put $2 } }
+    # panel login for a fresh container: user trafx, password from the command line or a short random one
+    :local pw $a3
+    :if ([:len $pw] > 0) do={
+      :local pwOk "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-@!#%+=:,"
+      :if ([:len $pw] < 6) do={ :error "password: at least 6 characters" }
+      :for i from=0 to=([:len $pw] - 1) do={
+        :if ([:typeof [:find $pwOk [:pick $pw $i]]] != "num") do={ :error "password: use only letters, digits and . _ - @ ! # % + = : ," }
+      }
+    } else={
+      # no look-alike characters (l 1 o 0 i)
+      :local al "abcdefghjkmnpqrstuvwxyz23456789"
+      :for i from=1 to=8 do={ :set pw ($pw . [:pick $al [:rndnum from=0 to=([:len $al] - 1)]]) }
+    }
+    # what to say about the login at the end: "set", "log" (3x-ui made one), "kept" (old data), "" (container existed)
+    :local login ""
 
     :foreach pass in={"check";"apply"} do={
       :local nAdd 0
@@ -398,6 +415,8 @@
         :local rootDir ($base . "/" . $ctName)
         :local dataDir ($base . "/" . $ctName . "-data")
         :local freeMb ([/system resource get free-hdd-space] / 1048576)
+        # fresh = no panel database yet; then login and template are set on the first start
+        :local fresh ([:len [/file find where name=($dataDir . "/x-ui.db")]] = 0 && [:len [/file find where name=("/" . $dataDir . "/x-ui.db")]] = 0)
         :if ([:len [/container find where name=$ctName]] > 0) do={
           :put ("  WARN  a container named " . $ctName . " exists but is not on " . $veth); :set nWarn ($nWarn + 1)
         } else={
@@ -409,10 +428,34 @@
               # RouterOS 7.20+ names env/mount lists with list=, older versions with name=
               :if (![$run ("/container envs add list=xui key=TZ value=\"" . $tz . "\"")]) do={ [$run ("/container envs add name=xui key=TZ value=\"" . $tz . "\"")] }
               :if (![$run ("/container mounts add list=xui src=\"" . $dataDir . "\" dst=/etc/x-ui")]) do={ [$run ("/container mounts add name=xui src=\"" . $dataDir . "\" dst=/etc/x-ui")] }
+              # fresh: put xui-init.sh, the xray template (both from GitHub) and the login in the data folder.
+              # The router downloads them: the container has no internet until "table add".
+              :local init false
+              :if ($fresh) do={
+                :set login "log"
+                :local ok true
+                :foreach f in={"xui-init.sh";"xray-template.json"} do={
+                  :do { :local r [/tool fetch url=($repo . "/" . $f) dst-path=($dataDir . "/" . $f) as-value] } on-error={ :set ok false }
+                  :delay 1s
+                  :if ([:len [/file find where name=($dataDir . "/" . $f)]] = 0) do={ :set ok false }
+                }
+                :if ($ok) do={
+                  :set ok [$run ("/file add name=\"" . $dataDir . "/xui-init.env\" contents=\"XUI_USER=\\\"trafx\\\"\\nXUI_PASS=\\\"" . $pw . "\\\"\\n\"")]
+                }
+                :if ($ok) do={
+                  :set init true
+                  :put "  DONE  xui-init.sh, xray-template.json and the login are in the data folder"
+                } else={
+                  :put "  WARN  could not download xui-init.sh / xray-template.json from GitHub; 3x-ui makes its own login (see the end)"
+                  :set nWarn ($nWarn + 1)
+                }
+              } else={ :set login "kept" }
               :local cAdd ("/container add name=" . $ctName . " remote-image=" . $image . " interface=" . $vname . " root-dir=\"" . $rootDir . "\" workdir=/app start-on-boot=yes logging=yes")
+              :if ($init) do={ :set cAdd ($cAdd . " entrypoint=/bin/sh cmd=/etc/x-ui/xui-init.sh") }
               :if (![$run ($cAdd . " envlists=xui mountlists=xui")]) do={
                 :if (![$run ($cAdd . " envlist=xui mounts=xui")]) do={ :error "could not add the container; see /log print where topics~\"container\"" }
               }
+              :local initLog [:len [/log find where message~"xui-init: "]]
               :put ("  DONE  container " . $ctName . " from " . $image . ", root-dir=" . $rootDir . ", data=" . $dataDir)
               :put "        downloading and starting, this can take a few minutes..."
               :local c ([/container find where name=$ctName]->0)
@@ -425,7 +468,25 @@
                 }
               }
               :if ($up) do={ :put ("  DONE  container " . $ctName . " is running") } else={ :put ("  WARN  container " . $ctName . " is not running after 5 minutes; check /container print and /log print where topics~\"container\""); :set nWarn ($nWarn + 1) }
-            } else={ :put ("  ADD   container " . $ctName . " from " . $image . ", root-dir=" . $rootDir); :set nAdd ($nAdd + 1) }
+              # xui-init.sh logs its result; wait for it (only new log lines count)
+              :if ($up && $init) do={
+                :local res ""
+                :for i from=1 to=30 do={
+                  :if ([:len $res] = 0) do={
+                    :if ([:len [/log find where message~"xui-init: xray template set"]] > 0 && [:len [/log find where message~"xui-init: "]] > $initLog) do={ :set res "ok" }
+                    :if ([:len [/log find where message~"xui-init: could not"]] > 0 && [:len [/log find where message~"xui-init: "]] > $initLog) do={ :set res "fail" }
+                    :if ([:len $res] = 0) do={ :delay 2s }
+                  }
+                }
+                :if ($res = "ok") do={ :set login "set"; :put "  DONE  panel login trafx and the xray template are set" } else={
+                  :put "  WARN  first-start setup did not finish; see /log print where message~\"xui-init\""
+                  :set nWarn ($nWarn + 1)
+                }
+              }
+            } else={
+              :put ("  ADD   container " . $ctName . " from " . $image . ", root-dir=" . $rootDir); :set nAdd ($nAdd + 1)
+              :if ($fresh) do={ :put "        on first start: panel login trafx and the xray template from GitHub" } else={ :put ("        panel data in " . $dataDir . " exists: its login and template are kept") }
+            }
           }
         }
       }
@@ -591,9 +652,16 @@
         :put ""
         :if ($nWarn > 0) do={ :put "install finished with warnings (see above)." } else={ :put "install finished." }
         :put "next:"
-        :put ("  1. open the panel: http://" . $wip . ":" . $panelPub . " , login from: /log print where message~\"Username\"")
-        :put "     change the login in the panel settings, and set the xray template:"
-        :put "     https://github.com/TrafXCloud/mikrotik-xui/blob/main/xray-template.json"
+        :put ("  1. open the panel: http://" . $wip . ":" . $panelPub)
+        :if ($login = "set") do={
+          :put ("     user: trafx   password: " . $pw . "   (the xray template is already set)")
+          :put "     change the password in the panel settings when you can."
+        }
+        :if ($login = "log") do={
+          :put "     login: /log print where message~\"Username\"   then change it in the panel settings"
+          :put "     and set the xray template: https://github.com/TrafXCloud/mikrotik-xui/blob/main/xray-template.json"
+        }
+        :if ($login = "kept") do={ :put "     login and xray template are the old ones (panel data was kept)" }
         :put "  2. \$xui table add <routing table>      (one per tunnel; the first one also carries the panel and dns)"
         :put "  3. \$xui port add <port> <table>, then create the inbound on that port in the panel"
         :return ""
@@ -656,7 +724,7 @@
           :do { :local f [:parse (":return [/container mounts get ([find where " . $q . "=xui]->0) src]")]; :set ms [:tostr [$f]] } on-error={}
         }
       }
-      :if ([:len $ms] > 0) do={ :put ("  KEEP  panel data folder " . $ms . " (delete it with /file remove if you do not need it)") }
+      :if ([:len $ms] > 0) do={ :put ("  KEEP  panel data folder " . $ms . " (to start over with a new login: /file remove \"" . $ms . "\")") }
       :put ("  " . $tag . "container envs and mounts named xui")
       :if ($ap) do={
         :foreach m in={"envs";"mounts"} do={
