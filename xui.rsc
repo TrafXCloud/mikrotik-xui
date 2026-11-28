@@ -591,7 +591,8 @@
         :put ""
         :if ($nWarn > 0) do={ :put "install finished with warnings (see above)." } else={ :put "install finished." }
         :put "next:"
-        :put ("  1. open the panel: http://" . $wip . ":" . $panelPub . " , change the default login, and set the xray template:")
+        :put ("  1. open the panel: http://" . $wip . ":" . $panelPub . " , login from: /log print where message~\"Username\"")
+        :put "     change the login in the panel settings, and set the xray template:"
         :put "     https://github.com/TrafXCloud/mikrotik-xui/blob/main/xray-template.json"
         :put "  2. \$xui table add <routing table>      (one per tunnel; the first one also carries the panel and dns)"
         :put "  3. \$xui port add <port> <table>, then create the inbound on that port in the panel"
