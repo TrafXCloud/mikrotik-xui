@@ -173,6 +173,23 @@ xray template (تنظیم خروجی‌ها) هم خودکار گذاشته می
 :global xui; $xui table sync to-de
 ```
 
+**عوض کردن پورت پنل یا ساب** (پیش‌فرض پنل ۱۴۲۲ و ساب ۱۴۲۳). اول مطمئن شوید پورت جدید را سرویس دیگری روی روتر استفاده نمی‌کند. بعد پورت را در دو قانون NAT هر کدام عوض کنید (مثال برای ساب):
+
+```
+/ip firewall nat set [find comment="xui:sub"] dst-port=8444
+/ip firewall nat set [find comment="xui:hairpin-sub"] dst-port=8444
+```
+
+برای پنل همین کار را با `xui:panel` و `xui:hairpin-panel` بکنید. بعد از این سه دستور، همانی را که الان روی روتر است (https، بدون https، یا خودامضا) یک بار دیگر بزنید تا Caddy و لینک‌های ساب در پنل پورت جدید را بگیرند:
+
+```
+:global xui; $xui tls apply
+:global xui; $xui tls off
+:global xui; $xui tls apply self
+```
+
+اگر لینک‌ها هنوز پورت قدیمی را دارند، `$xui tls` هشدار می‌دهد.
+
 به‌روزرسانی خود ابزار: همان دو خط اول مرحله‌ی ۲ (`/tool fetch` و `/import`). تنظیمات روتر دست نمی‌خورد.
 
 ## عیب‌یابی

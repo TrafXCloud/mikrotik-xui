@@ -570,6 +570,14 @@
                 :if ($ok) do={
                   :set ok [$run ("/file add name=\"" . $dataDir . "/xui-init.env\" contents=\"XUI_USER=\\\"trafx\\\"\\nXUI_PASS=\\\"" . $pw . "\\\"\\n\"")]
                 }
+                # the panel builds subscription links from the port inside (2096) unless told the public one
+                :local fip ""
+                :foreach a in=[/ip address find where interface=$wanDet] do={
+                  :if ([:len $fip] = 0) do={ :local ad [:tostr [/ip address get $a address]]; :set fip [:pick $ad 0 [:find $ad "/"]] }
+                }
+                :if ($ok && [:len $fip] > 0) do={
+                  [$run ("/file add name=\"" . $dataDir . "/xui-tls.env\" contents=\"XUI_TLS=\\\"off\\\"\\nXUI_TLS_IP=\\\"" . $fip . "\\\"\\nXUI_TLS_SUBPORT=\\\"" . $subPub . "\\\"\\n\"")]
+                }
                 :if ($ok) do={
                   :set init true
                   :put "  DONE  xui-init.sh, xray-template.json and the login are in the data folder"
@@ -895,8 +903,20 @@
     :foreach f in=[/file find where name=($dd . "/tls/panel.ip")] do={ :do { :set cip [:tostr [/file get $f contents]] } on-error={} }
     :if ([:len $cip] > 0 && [:pick $cip ([:len $cip] - 1)] = "\n") do={ :set cip [:pick $cip 0 ([:len $cip] - 1)] }
     :local selfOn ([:len [/file find where name=($dd . "/tls/panel.crt")]] > 0)
+    # the subscription link base xui-init.sh set last (none from an older xui-init.sh)
+    :local subSet ""
+    :local hasSubSet false
+    :foreach f in=[/file find where name=($dd . "/xui-sub.txt")] do={ :set hasSubSet true; :do { :set subSet [:tostr [/file get $f contents]] } on-error={} }
+    :if ([:len $subSet] > 0 && [:pick $subSet ([:len $subSet] - 1)] = "\n") do={ :set subSet [:pick $subSet 0 ([:len $subSet] - 1)] }
+    :local subWant ("http://" . $wip . ":" . $subPub)
+    :if ($acmeOn) do={ :set subWant ("https://" . $wip . ":" . $subPub) }
 
     :if ([:len $sub] = 0) do={
+      :if ($hasSubSet && $subSet != $subWant) do={
+        :local again "\$xui tls off"
+        :if ($acmeOn) do={ :set again "\$xui tls apply" } else={ :if ($selfOn) do={ :set again "\$xui tls apply self" } }
+        :put ("WARNING: the subscription links in the panel are " . $subSet . "/..., not " . $subWant . "/...; run :global xui; " . $again . " again")
+      }
       :if ($acmeOn) do={
         :local cert "certificate NOT there yet: see /log print where message~\"$caddyName\""
         :if ([$hasCert $cdir $wip]) do={ :set cert "Let's Encrypt certificate, Caddy renews it on its own" }
@@ -916,8 +936,8 @@
       :return ""
     }
 
-    :if ($want = "off" && !$acmeOn && !$selfOn) do={ :put ("tls is already off: http://" . $wip . ":" . $panelPub); :return "" }
-    :if ($want = "self" && !$acmeOn && $selfOn && $cip = $wip) do={ :put ("self-signed https is already on: https://" . $wip . ":" . $panelPub); :return "" }
+    :if ($want = "off" && !$acmeOn && !$selfOn && $subSet = $subWant) do={ :put ("tls is already off: http://" . $wip . ":" . $panelPub); :return "" }
+    :if ($want = "self" && !$acmeOn && $selfOn && $cip = $wip && $subSet = $subWant) do={ :put ("self-signed https is already on: https://" . $wip . ":" . $panelPub); :return "" }
 
     # ---- checks before anything changes ----
     :local br ""
@@ -943,7 +963,7 @@
     :local getFiles ({"xui-init.sh"=$dd})
     :if ($want = "acme") do={ :set ($getFiles->"Caddyfile") ($cdir . "/etc") }
     :foreach fn,dir in=$getFiles do={
-      :local mark "XUI_TLS_PROXY"
+      :local mark "xui-sub.txt"
       :if ($fn = "Caddyfile") do={ :set mark "XUI_SUB_PORT" }
       :local dst ($dir . "/" . $fn)
       :if (![$hasText $dst $mark]) do={
@@ -1035,7 +1055,7 @@
 
     # ---- 3x-ui: xui-tls.env and a restart (skipped when only Caddy was refreshed) ----
     :local need true
-    :if ($want = "acme" && $acmeOn && $oldIp = $wip) do={ :set need false }
+    :if ($want = "acme" && $acmeOn && $oldIp = $wip && $subSet = ("https://" . $wip . ":" . $subPub)) do={ :set need false }
     :if ($need) do={
       :local envF ($dd . "/xui-tls.env")
       :do { /file remove [find where name=$envF] } on-error={}
