@@ -23,9 +23,9 @@
   :local ctName "3x-ui"
   :local image "ghcr.io/trafxcloud/3x-ui:3.11.0"
   # public port on the WAN -> port inside the container
-  :local panelPub "2053"
+  :local panelPub "1422"
   :local panelIn "2053"
-  :local subPub "2096"
+  :local subPub "1423"
   :local subIn "2096"
   # "tls apply": Caddy in front of the panel with a Let's Encrypt certificate (.31 is outside .2-lastIp)
   :local caddyIp "172.17.0.31"
@@ -707,7 +707,7 @@
         :if (($sn->0) = ($keep->0)) do={ $out $pass "  OK    nat xui:keep-client-ip is the first srcnat rule" } else={ :put "  WARN  nat xui:keep-client-ip is not the first srcnat rule"; :set nWarn ($nWarn + 1) }
       }
       # hairpin: an xui user opening the panel on the router's public ip comes from the container
-      # (172.17.0.x -> router ip:2053). The dstnat rules xui:hairpin-panel/-sub below send it to the
+      # (172.17.0.x -> router ip:1422). The dstnat rules xui:hairpin-panel/-sub below send it to the
       # panel; this masquerade makes the panel answer through the router, not straight to .x
       # (users of the router's own VPNs need no masquerade: the panel answers via its gateway)
       :local hp [/ip firewall nat find where comment="xui:hairpin"]
