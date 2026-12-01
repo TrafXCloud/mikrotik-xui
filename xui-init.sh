@@ -37,11 +37,12 @@ fi
 
 # "$xui tls ..." puts xui-tls.env here and restarts the container. XUI_TLS is one of:
 #   proxy  Caddy in front (Let's Encrypt): the panel serves plain http to Caddy only, and the
-#          subscription links it hands out are https://<ip>:<sub port> (XUI_TLS_SUBPORT)
+#          subscription links it hands out are https://<host>:<sub port> (XUI_TLS_SUBPORT)
 #   self   self-signed certificate made here (the key never leaves the data folder); the
 #          subscription stays http, since v2ray apps refuse self-signed certificates
 #   off    plain http
-# XUI_TLS_IP is the router's public ip, XUI_TLS_PROXY the ip Caddy talks to the panel from.
+# XUI_TLS_IP is the router's public ip, XUI_TLS_HOST what Caddy's certificate is for (that ip, or
+# a domain: "$xui tls apply <domain>"), XUI_TLS_PROXY the ip Caddy talks to the panel from.
 # The public sub port (XUI_TLS_SUBPORT) is not the one inside (2096), and the panel builds its
 # links from the inside one when subURI is empty: so the links are set in every mode.
 xui_tls_db() {
@@ -59,6 +60,12 @@ base = ""
 if ip and subport:
     base = "%s://%s:%s" % ("https" if mode == "proxy" else "http", ip, subport)
 mine = re.compile(r"^https?://[0-9]{1,3}(\.[0-9]{1,3}){3}:[0-9]+")
+# the base set last time (it can hold a domain, which the ip pattern above does not catch)
+old = ""
+try:
+    old = open("/etc/x-ui/xui-sub.txt").read().strip()
+except OSError:
+    pass
 uris = {"subURI": "subPath", "subJsonURI": "subJsonPath", "subClashURI": "subClashPath"}
 defaults = {"subPath": "/sub/", "subJsonPath": "/json/", "subClashPath": "/clash/"}
 put("webCertFile", crt if mode == "self" else "")
@@ -70,8 +77,8 @@ for u, pth in uris.items():
     cur = get(u)
     m = mine.match(cur)
     # proxy: always (Caddy has the sub port); otherwise only an empty link or one xui set
-    # (<ip>:<port> + the panel's own path); a link the admin typed stays
-    if mode == "proxy" or not cur or (m and cur[m.end():] == p):
+    # (<ip>:<port> or the base set last time, + the panel's own path); a link the admin typed stays
+    if mode == "proxy" or not cur or (m and cur[m.end():] == p) or (old and cur == old + p):
         put(u, base + p if base else "")
 if mode == "proxy":
     put("trustedProxyCIDRs", proxy + "/32")
@@ -85,11 +92,13 @@ EOF
 if [ -f "$D/xui-tls.env" ]; then
   XUI_TLS=""
   XUI_TLS_IP=""
+  XUI_TLS_HOST=""
   XUI_TLS_SUBPORT="2096"
   XUI_TLS_PROXY=""
   . "$D/xui-tls.env"
   rm -f "$D/xui-tls.env"
   [ "$XUI_TLS" = "on" ] && XUI_TLS="self"
+  [ -n "$XUI_TLS_HOST" ] || XUI_TLS_HOST="$XUI_TLS_IP"
   OK=""
   if [ "$XUI_TLS" = "self" ] && [ -n "$XUI_TLS_IP" ]; then
     mkdir -p "$D/tls"
@@ -105,9 +114,9 @@ if [ -f "$D/xui-tls.env" ]; then
       && xui_tls_db self "$XUI_TLS_IP" "$XUI_TLS_SUBPORT" "$XUI_TLS_PROXY" "$D/tls/panel.crt" "$D/tls/panel.key" \
       && OK="xui-tls: panel https on (self-signed) for $XUI_TLS_IP, subscription links http://$XUI_TLS_IP:$XUI_TLS_SUBPORT"
   elif [ "$XUI_TLS" = "proxy" ] && [ -n "$XUI_TLS_IP" ] && [ -n "$XUI_TLS_PROXY" ]; then
-    xui_tls_db proxy "$XUI_TLS_IP" "$XUI_TLS_SUBPORT" "$XUI_TLS_PROXY" "" "" \
+    xui_tls_db proxy "$XUI_TLS_HOST" "$XUI_TLS_SUBPORT" "$XUI_TLS_PROXY" "" "" \
       && rm -rf "$D/tls" \
-      && OK="xui-tls: panel behind caddy, subscription links https://$XUI_TLS_IP:$XUI_TLS_SUBPORT"
+      && OK="xui-tls: panel behind caddy, subscription links https://$XUI_TLS_HOST:$XUI_TLS_SUBPORT"
   elif [ "$XUI_TLS" = "off" ]; then
     { [ ! -f "$D/x-ui.db" ] || xui_tls_db off "$XUI_TLS_IP" "$XUI_TLS_SUBPORT" "$XUI_TLS_PROXY" "" ""; } \
       && rm -rf "$D/tls" \

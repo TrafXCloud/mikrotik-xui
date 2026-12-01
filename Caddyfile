@@ -1,8 +1,10 @@
 # Caddy in front of the 3x-ui panel and subscription (https://github.com/TrafXCloud/mikrotik-xui).
-# "$xui tls apply" runs it: a publicly trusted Let's Encrypt certificate for the router's IP
-# (6-day "shortlived" profile), renewed by Caddy on its own without a restart. Port 80 of the
-# router goes to Caddy for the http-01 check. Values come from the container's env:
-#   XUI_IP          router public ip, e.g. 203.0.113.7
+# "$xui tls apply [domain]" runs it: a publicly trusted Let's Encrypt certificate for the router's
+# IP (6-day "shortlived" profile) or for a domain that points to it (90-day "classic" profile),
+# renewed by Caddy on its own without a restart. Port 80 of the router goes to Caddy for the
+# http-01 check. Values come from the container's env:
+#   XUI_HOST        what the certificate is for: the router public ip, or the domain
+#   XUI_PROFILE     Let's Encrypt profile: shortlived (ip) or classic (domain)
 #   XUI_PANEL_PORT  public https port of the panel, e.g. 1422
 #   XUI_PANEL       the panel inside, e.g. 172.17.0.2:2053
 #   XUI_SUB_PORT    public https port of the subscription, e.g. 1423
@@ -11,25 +13,25 @@
 	admin off
 	# clients that open an IP send no SNI, and after dstnat Caddy sees its own 172.17.0.x as the
 	# local address: without this it finds no certificate and the handshake fails
-	default_sni {$XUI_IP}
+	default_sni {$XUI_HOST}
 }
 
 (letsencrypt) {
 	tls {
 		issuer acme {
-			profile shortlived
+			profile {$XUI_PROFILE}
 			# port 443 of the router is usually not Caddy's: go straight to http-01 on port 80
 			disable_tlsalpn_challenge
 		}
 	}
 }
 
-{$XUI_IP}:{$XUI_PANEL_PORT} {
+{$XUI_HOST}:{$XUI_PANEL_PORT} {
 	import letsencrypt
 	reverse_proxy {$XUI_PANEL}
 }
 
-{$XUI_IP}:{$XUI_SUB_PORT} {
+{$XUI_HOST}:{$XUI_SUB_PORT} {
 	import letsencrypt
 	reverse_proxy {$XUI_SUB}
 }

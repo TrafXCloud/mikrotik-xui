@@ -95,6 +95,7 @@
     :put "\$xui install apply [password] (creates only the ADD items; panel user trafx, random password if none)"
     :put "\$xui tls                       (panel https status)"
     :put "\$xui tls apply                 (trusted Let's Encrypt https for panel and subscription, via Caddy; needs port 80)"
+    :put "\$xui tls apply <domain>        (the same for a domain whose A record is the router ip, e.g. panel.example.com)"
     :put "\$xui tls apply self            (self-signed https for the panel, no port 80 needed)"
     :put "\$xui tls off                   (plain http again)"
     :put "\$xui uninstall                 (lists what would be removed, changes nothing)"
@@ -855,7 +856,8 @@
   # ---- tls ----
   # "tls apply": Caddy (own container on its own veth) in front of the panel and the subscription,
   #   with a publicly trusted Let's Encrypt certificate for the router's ip (6-day, Caddy renews it
-  #   without a restart). Router port 80 goes to Caddy for the http-01 check. The panel itself stays
+  #   without a restart). "tls apply <domain>": the same for a domain whose A record is the router's
+  #   ip (90-day certificate); the panel and the subscription links then use the domain. Router port 80 goes to Caddy for the http-01 check. The panel itself stays
   #   plain http, reachable only from the bridge. Caddy first gets the certificate; only then the
   #   public ports move to it, so a failed certificate leaves the panel as it was.
   # "tls apply self": self-signed certificate made inside the 3x-ui container (no port 80 needed;
@@ -864,11 +866,22 @@
   # The router writes xui-tls.env into the panel data folder and restarts 3x-ui; xui-init.sh does
   # the rest inside the container, so no key passes through the router or its log.
   :if ($cmd = "tls") do={
-    :if ([:len $sub] > 0 && $sub != "apply" && $sub != "off") do={ :error "usage: \$xui tls [apply [self] | off]" }
-    :if ($sub = "apply" && [:len $a3] > 0 && $a3 != "self") do={ :error "usage: \$xui tls apply [self]" }
+    :if ([:len $sub] > 0 && $sub != "apply" && $sub != "off") do={ :error "usage: \$xui tls [apply [self | <domain>] | off]" }
     :local want "acme"
-    :if ($a3 = "self") do={ :set want "self" }
+    :local dom ""
+    :if ($a3 = "self") do={ :set want "self" } else={ :if ($sub = "apply") do={ :set dom $a3 } }
     :if ($sub = "off") do={ :set want "off" }
+    :if ([:len $dom] > 0) do={
+      :local bad ("\"" . $dom . "\" is not a domain: write it like panel.example.com, in small letters (or use: \$xui tls apply self)")
+      :local okc "abcdefghijklmnopqrstuvwxyz0123456789.-"
+      :for i from=0 to=([:len $dom] - 1) do={
+        :if ([:typeof [:find $okc [:pick $dom $i]]] != "num") do={ :error $bad }
+      }
+      :local l0 [:pick $dom 0 1]
+      :local l9 [:pick $dom ([:len $dom] - 1)]
+      :if ([:typeof [:find $dom "."]] != "num" || $l0 = "." || $l0 = "-" || $l9 = "." || $l9 = "-") do={ :error $bad }
+      :if ([:typeof [:toip $dom]] = "ip") do={ :error "that is an ip, not a domain; for the router ip just run: \$xui tls apply" }
+    }
     :local cs [/container find where interface=$veth]
     :if ([:len $cs] = 0) do={ :error ("no container on " . $veth . "; run \$xui install apply first") }
     :local c ($cs->0)
@@ -888,6 +901,9 @@
       :if ([:len $wip] = 0) do={ :local ad [:tostr [/ip address get $a address]]; :set wip [:pick $ad 0 [:find $ad "/"]] }
     }
     :if ([:len $wip] = 0) do={ :error "no ip on the WAN (in-interface of nat rule xui:panel); run \$xui install" }
+    # what the new certificate is for: the router ip, or the domain
+    :local host $wip
+    :if ([:len $dom] > 0) do={ :set host $dom }
     # Caddy's folder sits next to the panel data folder; its certificates are kept in etc/data
     :local ls -1
     :for i from=0 to=([:len $dd] - 1) do={ :if ([:pick $dd $i] = "/") do={ :set ls $i } }
@@ -896,6 +912,19 @@
     :local hasCert do={
       :return ([:len [/file find where name~($1 . "/etc/data/caddy/certificates/") name~($2 . ".crt\$")]] > 0)
     }
+    # what Caddy's certificate is for now (XUI_HOST; a Caddy from before domains has only XUI_IP)
+    :local chost ""
+    :local cold ""
+    :foreach e in=[/container envs find] do={
+      :local en ""
+      :do { :set en [:tostr [/container envs get $e list]] } on-error={ :do { :set en [:tostr [/container envs get $e name]] } on-error={} }
+      :if ($en = $caddyName) do={
+        :local k [:tostr [/container envs get $e key]]
+        :if ($k = "XUI_HOST") do={ :set chost [:tostr [/container envs get $e value]] }
+        :if ($k = "XUI_IP") do={ :set cold [:tostr [/container envs get $e value]] }
+      }
+    }
+    :if ([:len $chost] = 0) do={ :set chost $cold }
     # current mode: acme = the public panel port goes to Caddy; self = a self-signed certificate is there
     :local acmeOn false
     :foreach r in=[/ip firewall nat find where comment="xui:panel"] do={ :if ([:tostr [/ip firewall nat get $r to-addresses]] = $caddyIp) do={ :set acmeOn true } }
@@ -908,19 +937,29 @@
     :local hasSubSet false
     :foreach f in=[/file find where name=($dd . "/xui-sub.txt")] do={ :set hasSubSet true; :do { :set subSet [:tostr [/file get $f contents]] } on-error={} }
     :if ([:len $subSet] > 0 && [:pick $subSet ([:len $subSet] - 1)] = "\n") do={ :set subSet [:pick $subSet 0 ([:len $subSet] - 1)] }
+    :local shost $wip
+    :if ($acmeOn && [:len $chost] > 0) do={ :set shost $chost }
     :local subWant ("http://" . $wip . ":" . $subPub)
-    :if ($acmeOn) do={ :set subWant ("https://" . $wip . ":" . $subPub) }
+    :if ($acmeOn) do={ :set subWant ("https://" . $shost . ":" . $subPub) }
 
     :if ([:len $sub] = 0) do={
       :if ($hasSubSet && $subSet != $subWant) do={
         :local again "\$xui tls off"
-        :if ($acmeOn) do={ :set again "\$xui tls apply" } else={ :if ($selfOn) do={ :set again "\$xui tls apply self" } }
+        :if ($acmeOn) do={
+          :set again "\$xui tls apply"
+          :if ($shost != $wip) do={ :set again ($again . " " . $shost) }
+        } else={ :if ($selfOn) do={ :set again "\$xui tls apply self" } }
         :put ("WARNING: the subscription links in the panel are " . $subSet . "/..., not " . $subWant . "/...; run :global xui; " . $again . " again")
       }
       :if ($acmeOn) do={
         :local cert "certificate NOT there yet: see /log print where message~\"$caddyName\""
-        :if ([$hasCert $cdir $wip]) do={ :set cert "Let's Encrypt certificate, Caddy renews it on its own" }
-        :put ("panel: https://" . $wip . ":" . $panelPub . "   subscription: https://" . $wip . ":" . $subPub . "  (" . $cert . ")")
+        :if ([$hasCert $cdir $shost]) do={ :set cert "Let's Encrypt certificate, Caddy renews it on its own" }
+        :put ("panel: https://" . $shost . ":" . $panelPub . "   subscription: https://" . $shost . ":" . $subPub . "  (" . $cert . ")")
+        :if ($shost != $wip) do={
+          :local rip ""
+          :do { :set rip [:tostr [:resolve $shost]] } on-error={}
+          :if ($rip != $wip) do={ :put ("WARNING: " . $shost . " points to " . $rip . ", not to the router ip " . $wip . "; fix its A record, or for the ip: :global xui; \$xui tls apply") }
+        }
         :put "to go back to http: :global xui; \$xui tls off"
       } else={
         :if ($selfOn) do={
@@ -930,6 +969,7 @@
         } else={
           :put ("panel: http://" . $wip . ":" . $panelPub . "  (no tls: the panel password crosses the internet unencrypted)")
           :put "to turn https on: :global xui; \$xui tls apply   (Let's Encrypt; router port 80 goes to Caddy)"
+          :put "  with a domain:    :global xui; \$xui tls apply panel.example.com   (its A record must be the router ip)"
           :put "  without port 80:  :global xui; \$xui tls apply self   (self-signed; browsers warn, management programs refuse it)"
         }
       }
@@ -951,6 +991,14 @@
       }
       :foreach a in=[/ip address find where address=($prefix . "1/24")] do={ :set br [/ip address get $a interface] }
       :if ([:len $br] = 0) do={ :error ("no bridge with " . $prefix . "1/24; run \$xui install") }
+      # Let's Encrypt checks the domain through port 80 of the ip it points to: that must be this router
+      :if ([:len $dom] > 0) do={
+        :local rip ""
+        :do { :set rip [:tostr [:resolve $dom]] } on-error={}
+        :if ([:len $rip] = 0) do={ :error ("the router cannot find " . $dom . " in DNS. Add an A record " . $dom . " -> " . $wip . ", wait a few minutes, then try again. Nothing was changed.") }
+        :if ($rip != $wip) do={ :error ($dom . " points to " . $rip . ", not to this router (" . $wip . "). Set its A record to " . $wip . " (on Cloudflare: DNS only, grey cloud), wait a few minutes, then try again. Nothing was changed.") }
+      }
+      :if ($acmeOn && $chost != $host) do={ :put ("  NOTE  the certificate moves from " . $chost . " to " . $host) }
     }
 
     # ---- xui-init.sh and the Caddyfile in the data folders: get current ones from GitHub ----
@@ -963,8 +1011,8 @@
     :local getFiles ({"xui-init.sh"=$dd})
     :if ($want = "acme") do={ :set ($getFiles->"Caddyfile") ($cdir . "/etc") }
     :foreach fn,dir in=$getFiles do={
-      :local mark "xui-sub.txt"
-      :if ($fn = "Caddyfile") do={ :set mark "XUI_SUB_PORT" }
+      :local mark "XUI_TLS_HOST"
+      :if ($fn = "Caddyfile") do={ :set mark "XUI_PROFILE" }
       :local dst ($dir . "/" . $fn)
       :if (![$hasText $dst $mark]) do={
         :local tmpF ($dst . ".new")
@@ -982,13 +1030,7 @@
     }
 
     # ---- acme, step 1: Caddy gets its certificate (the public panel ports do not move yet) ----
-    :local oldIp ""
     :if ($want = "acme") do={
-      :foreach e in=[/container envs find] do={
-        :local en ""
-        :do { :set en [:tostr [/container envs get $e list]] } on-error={ :do { :set en [:tostr [/container envs get $e name]] } on-error={} }
-        :if ($en = $caddyName && [:tostr [/container envs get $e key]] = "XUI_IP") do={ :set oldIp [:tostr [/container envs get $e value]] }
-      }
       :if ([:len [/interface veth find where name=$caddyVeth]] = 0) do={
         /interface veth add name=$caddyVeth address=($caddyIp . "/24") gateway=($prefix . "1") comment="xui:caddy"
         /interface bridge port add bridge=$br interface=$caddyVeth comment="xui:caddy"
@@ -998,7 +1040,10 @@
       :foreach m in={"envs";"mounts"} do={
         :foreach q in={"list";"name"} do={ [$run ("/container " . $m . " remove [find where " . $q . "=" . $caddyName . "]")] }
       }
-      :local envs ({"XUI_IP"=$wip; "XUI_PANEL_PORT"=$panelPub; "XUI_PANEL"=($panelIp . ":" . $panelIn); "XUI_SUB_PORT"=$subPub; "XUI_SUB"=($panelIp . ":" . $subIn); "XDG_DATA_HOME"="/etc/caddy/data"; "XDG_CONFIG_HOME"="/etc/caddy/config"})
+      # Let's Encrypt gives an ip only the 6-day "shortlived" certificate; a domain gets the usual 90 days
+      :local prof "shortlived"
+      :if ([:len $dom] > 0) do={ :set prof "classic" }
+      :local envs ({"XUI_IP"=$wip; "XUI_HOST"=$host; "XUI_PROFILE"=$prof; "XUI_PANEL_PORT"=$panelPub; "XUI_PANEL"=($panelIp . ":" . $panelIn); "XUI_SUB_PORT"=$subPub; "XUI_SUB"=($panelIp . ":" . $subIn); "XDG_DATA_HOME"="/etc/caddy/data"; "XDG_CONFIG_HOME"="/etc/caddy/config"})
       :foreach k,v in=$envs do={
         :if (![$run ("/container envs add list=" . $caddyName . " key=" . $k . " value=\"" . $v . "\"")]) do={ [$run ("/container envs add name=" . $caddyName . " key=" . $k . " value=\"" . $v . "\"")] }
       }
@@ -1037,12 +1082,12 @@
       :put "        waiting for the Let's Encrypt certificate (up to 2 minutes)..."
       :local got false
       :for j from=1 to=40 do={
-        :if (!$got) do={ :set got [$hasCert $cdir $wip]; :if (!$got) do={ :delay 3s } }
+        :if (!$got) do={ :set got [$hasCert $cdir $host]; :if (!$got) do={ :delay 3s } }
       }
       :if (!$got) do={
-        :error ("no certificate yet; the panel was not changed and Caddy keeps trying. Router port 80 must be reachable from the internet. See /log print where message~\"" . $caddyName . "\" (look for \"challenge failed\"), then run \$xui tls apply again; or \$xui tls apply self")
+        :error ("no certificate yet for " . $host . "; the panel was not changed and Caddy keeps trying. Router port 80 must be reachable from the internet. See /log print where message~\"" . $caddyName . "\" (look for \"challenge failed\"), then run the same \$xui tls apply again; or \$xui tls apply self")
       }
-      :put ("  DONE  Let's Encrypt certificate for " . $wip)
+      :put ("  DONE  Let's Encrypt certificate for " . $host)
     }
 
     # ---- going away from acme: the public ports back to the panel itself ----
@@ -1055,14 +1100,14 @@
 
     # ---- 3x-ui: xui-tls.env and a restart (skipped when only Caddy was refreshed) ----
     :local need true
-    :if ($want = "acme" && $acmeOn && $oldIp = $wip && $subSet = ("https://" . $wip . ":" . $subPub)) do={ :set need false }
+    :if ($want = "acme" && $acmeOn && $chost = $host && $subSet = ("https://" . $host . ":" . $subPub)) do={ :set need false }
     :if ($need) do={
       :local envF ($dd . "/xui-tls.env")
       :do { /file remove [find where name=$envF] } on-error={}
       :local mode "proxy"
       :if ($want = "self") do={ :set mode "self" }
       :if ($want = "off") do={ :set mode "off" }
-      :local body ("XUI_TLS=\\\"" . $mode . "\\\"\\nXUI_TLS_IP=\\\"" . $wip . "\\\"\\nXUI_TLS_SUBPORT=\\\"" . $subPub . "\\\"\\nXUI_TLS_PROXY=\\\"" . $caddyIp . "\\\"\\n")
+      :local body ("XUI_TLS=\\\"" . $mode . "\\\"\\nXUI_TLS_IP=\\\"" . $wip . "\\\"\\nXUI_TLS_HOST=\\\"" . $host . "\\\"\\nXUI_TLS_SUBPORT=\\\"" . $subPub . "\\\"\\nXUI_TLS_PROXY=\\\"" . $caddyIp . "\\\"\\n")
       :if (![$run ("/file add name=\"" . $envF . "\" contents=\"" . $body . "\"")]) do={ :error ("could not write " . $envF) }
       :local nLog [:len [/log find where message~"xui-tls: "]]
       :local cn [/container get $c name]
@@ -1107,8 +1152,8 @@
       }
       :put ("  DONE  ports " . $panelPub . " and " . $subPub . " go to Caddy (" . $caddyIp . ")")
       :put ""
-      :put ("panel:        https://" . $wip . ":" . $panelPub . "   (trusted certificate, no browser warning)")
-      :put ("subscription: https://" . $wip . ":" . $subPub . "   (the links in the panel are https now)")
+      :put ("panel:        https://" . $host . ":" . $panelPub . "   (trusted certificate, no browser warning)")
+      :put ("subscription: https://" . $host . ":" . $subPub . "   (the links in the panel are https now)")
       :put "  http:// no longer opens them. Caddy renews the certificate every few days on its own;"
       :put "  router port 80 must stay open to the internet for that."
     }
