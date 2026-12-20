@@ -259,7 +259,8 @@
         }
       }
       :if ($clear) do={
-        :local cs [/ip firewall connection find where src-address~("^" . $ip . ":")]
+        # "ip:port" on older versions, the ip alone on newer ones (the port is in src-port)
+        :local cs [/ip firewall connection find where src-address~("^" . $ip . "(:|\$)")]
         :do { /ip firewall connection remove $cs } on-error={}
         :put ("  cleared " . [:len $cs] . " open connections of " . $t . " (" . $ip . "); its users reconnect on their own")
       }
