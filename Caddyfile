@@ -6,12 +6,12 @@
 #   XUI_HOST        what the certificate is for: the router public ip, or the domain
 #   XUI_PROFILE     Let's Encrypt profile: shortlived (ip) or classic (domain)
 #   XUI_PANEL_PORT  public https port of the panel, e.g. 1422
-#   XUI_PANEL       the panel inside, e.g. 172.17.0.2:2053
+#   XUI_PANEL       the panel inside, e.g. 172.31.0.2:2053
 #   XUI_SUB_PORT    public https port of the subscription, e.g. 1423
-#   XUI_SUB         the subscription inside, e.g. 172.17.0.2:2096
+#   XUI_SUB         the subscription inside, e.g. 172.31.0.2:2096
 {
 	admin off
-	# clients that open an IP send no SNI, and after dstnat Caddy sees its own 172.17.0.x as the
+	# clients that open an IP send no SNI, and after dstnat Caddy sees its own container address as the
 	# local address: without this it finds no certificate and the handshake fails
 	default_sni {$XUI_HOST}
 }

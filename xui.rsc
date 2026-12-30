@@ -13,12 +13,11 @@
 
 :global xui do={
   # ---- router settings ----
-  :local net "172.17.0.0/24"
-  :local prefix "172.17.0."
-  :local veth "veth1"
-  :local panelIp "172.17.0.2"
+  # The container network is found below ("network"): the one xui already has on this router, else for a
+  # new install the first free 172.31.N.0/24. .1 is the router, .2 the panel, .3-.30 the tables, .31 Caddy.
   # used only by "install apply" when it has to create things
-  :local bridge "dockers"
+  :local newVeth "veth-xui"
+  :local bridge "br-xui"
   :local lastIp 30
   :local ctName "3x-ui"
   :local image "ghcr.io/trafxcloud/3x-ui:3.11.0"
@@ -28,14 +27,13 @@
   :local subPub "1423"
   :local subIn "2096"
   # "tls apply": Caddy in front of the panel with a Let's Encrypt certificate (.31 is outside .2-lastIp)
-  :local caddyIp "172.17.0.31"
   :local caddyVeth "veth-caddy"
   :local caddyName "xui-caddy"
   :local caddyImage "ghcr.io/trafxcloud/caddy:2.11.9"
   # install downloads xui-init.sh and xray-template.json from here
   :local repo "https://raw.githubusercontent.com/TrafXCloud/mikrotik-xui/main"
 
-  # args typed in the console arrive as num/ip types (9001, 172.17.0.3); keep everything as strings
+  # args typed in the console arrive as num/ip types (9001, 172.31.0.3); keep everything as strings
   :local cmd [:tostr $1]
   :local sub [:tostr $2]
   :local a3 [:tostr $3]
@@ -117,6 +115,76 @@
     :put "then turn containers on (it asks for a power cycle or the reset button within 5 minutes):"
     :put "  /system device-mode update container=yes"
     :return ""
+  }
+
+  # ---- network ----
+  # "172.31.4.2/24" -> "172.31.4."
+  :local prefixOf do={
+    :local a [:tostr $1]
+    :local d -1
+    :if ([:len $a] > 0) do={ :for i from=0 to=([:len $a] - 1) do={ :if ([:pick $a $i] = ".") do={ :set d $i } } }
+    :if ($d < 0) do={ :return "" }
+    :return [:pick $a 0 ($d + 1)]
+  }
+  # what xui made before, also when an install or uninstall stopped half way
+  :local prefix ""
+  :foreach id in=[/ip firewall nat find where comment="xui:panel"] do={ :set prefix [$prefixOf [/ip firewall nat get $id to-addresses]] }
+  :if ([:len $prefix] = 0) do={ :foreach id in=[/interface veth find where comment="xui:veth"] do={ :set prefix [$prefixOf ([/interface veth get $id address]->0)] } }
+  :if ([:len $prefix] = 0) do={ :foreach id in=[/ip address find where comment="xui:bridge"] do={ :set prefix [$prefixOf [/ip address get $id address]] } }
+  # a 3x-ui container made by hand on the network xui used before (172.17.0.2): xui goes on with it
+  :if ([:len $prefix] = 0) do={
+    :foreach id in=[/interface veth find] do={
+      :local on false
+      :foreach a in=[/interface veth get $id address] do={ :if ([:pick [:tostr $a] 0 11] = "172.17.0.2/") do={ :set on true } }
+      :if ($on) do={
+        :local vn [/interface veth get $id name]
+        :foreach c in=[/container find where interface=$vn] do={
+          :local what ""
+          :do { :set what ($what . [:tostr [/container get $c name]]) } on-error={}
+          :do { :set what ($what . [:tostr [/container get $c tag]]) } on-error={}
+          :if ([:typeof [:find $what "3x-ui"]] = "num") do={ :set prefix "172.17.0." }
+        }
+      }
+    }
+  }
+  # new: no address, route or veth of the router may touch it
+  :if ([:len $prefix] = 0) do={
+    :local n 0
+    :while ([:len $prefix] = 0 && $n < 256) do={
+      :local cand ("172.31." . $n . ".")
+      :local cn [:toip ($cand . "0")]
+      :local cm [:toip ($cand . "255")]
+      :local free true
+      :foreach r in=[/ip route find where dst-address!=0.0.0.0/0] do={
+        :if ($free) do={
+          :local d [/ip route get $r dst-address]
+          :local ds [:tostr $d]
+          :local sl [:find $ds "/"]
+          :local di $ds
+          :if ([:typeof $sl] = "num") do={ :set di [:pick $ds 0 $sl] }
+          :set di [:toip $di]
+          :if ([:typeof $di] = "ip") do={
+            :if ($di >= $cn && $di <= $cm) do={ :set free false }
+            :if ([:typeof $sl] = "num" && $cn in $d) do={ :set free false }
+          }
+        }
+      }
+      :foreach a in=[/ip address find] do={ :if ([$prefixOf [/ip address get $a address]] = $cand) do={ :set free false } }
+      :foreach v in=[/interface veth find] do={
+        :foreach a in=[/interface veth get $v address] do={ :if ([$prefixOf $a] = $cand) do={ :set free false } }
+      }
+      :if ($free) do={ :set prefix $cand }
+      :set n ($n + 1)
+    }
+    :if ([:len $prefix] = 0) do={ :error "no free 172.31.N.0/24 on this router for the container (see /ip route print where dst-address in 172.16.0.0/12)" }
+  }
+  :local net ($prefix . "0/24")
+  :local panelIp ($prefix . "2")
+  :local caddyIp ($prefix . "31")
+  # the veth that has the panel's ip
+  :local veth $newVeth
+  :foreach id in=[/interface veth find] do={
+    :foreach a in=[/interface veth get $id address] do={ :if ([:tostr $a] = ($panelIp . "/24") || [:tostr $a] = $panelIp) do={ :set veth [/interface veth get $id name] } }
   }
 
   # ---- read state from xui: comments ----
@@ -359,8 +427,10 @@
     :if ([:len $wan] = 0) do={ :error "no WAN: nat rule xui:panel is missing or has no in-interface; run \$xui install" }
     :if ([:typeof ($portTable->$port)] != "nothing") do={ :error ("port " . $port . " already goes to " . ($portTable->$port)) }
     :if ([:typeof ($tables->$t)] = "nothing") do={ :error ("table " . $t . " is not in xui; run: \$xui table add " . $t) }
+    # not $port: inside "find where" that is the rule's own port property
+    :local want $port
     :foreach p in=$protos do={
-      :if ([:len [/ip firewall nat find where chain=dstnat dst-port=$port protocol=$p]] > 0) do={ :error ("another dstnat rule already uses " . $p . "/" . $port) }
+      :if ([:len [/ip firewall nat find where chain=dstnat dst-port=$want protocol=$p]] > 0) do={ :error ("another dstnat rule already uses " . $p . "/" . $port) }
     }
     :foreach p in=$protos do={
       /ip firewall nat add chain=dstnat in-interface=$wan dst-address-type=local protocol=$p dst-port=$port action=dst-nat to-addresses=($tables->$t) comment=("xui:port=" . $port . ";table=" . $t)
@@ -375,7 +445,9 @@
     :local t $a4
     :if ([:typeof ($portTable->$port)] = "nothing") do={ :error ("port " . $port . " is not in xui") }
     :if ([:typeof ($tables->$t)] = "nothing") do={ :error ("table " . $t . " is not in xui") }
-    :foreach id in=[/ip firewall nat find where comment=("xui:port=" . $port . ";table=" . ($portTable->$port))] do={
+    # made before "find where": in there $port is the rule's own port property
+    :local cm ("xui:port=" . $port . ";table=" . ($portTable->$port))
+    :foreach id in=[/ip firewall nat find where comment=$cm] do={
       /ip firewall nat set $id to-addresses=($tables->$t) comment=("xui:port=" . $port . ";table=" . $t)
     }
     :put ("port " . $port . " moved " . ($portTable->$port) . " -> " . $t . ". Open connections keep the old exit until they reconnect.")
@@ -386,7 +458,9 @@
   :if ($cmd = "port" && $sub = "del") do={
     :local port $a3
     :if ([:typeof ($portTable->$port)] = "nothing") do={ :error ("port " . $port . " is not in xui") }
-    /ip firewall nat remove [find where comment=("xui:port=" . $port . ";table=" . ($portTable->$port))]
+    # made before "find where": in there $port is the rule's own port property
+    :local cm ("xui:port=" . $port . ";table=" . ($portTable->$port))
+    /ip firewall nat remove [find where comment=$cm]
     :put ("deleted port " . $port . ". Delete its inbound in the panel too.")
     :return ""
   }
@@ -717,7 +791,7 @@
         :if (($sn->0) = ($keep->0)) do={ $out $pass "  OK    nat xui:keep-client-ip is the first srcnat rule" } else={ :put "  WARN  nat xui:keep-client-ip is not the first srcnat rule"; :set nWarn ($nWarn + 1) }
       }
       # hairpin: an xui user opening the panel on the router's public ip comes from the container
-      # (172.17.0.x -> router ip:1422). The dstnat rules xui:hairpin-panel/-sub below send it to the
+      # (<prefix>x -> router ip:1422). The dstnat rules xui:hairpin-panel/-sub below send it to the
       # panel; this masquerade makes the panel answer through the router, not straight to .x
       # (users of the router's own VPNs need no masquerade: the panel answers via its gateway)
       :local hp [/ip firewall nat find where comment="xui:hairpin"]
@@ -756,7 +830,7 @@
           :if ([:len $wanDet] > 0 && [/ip firewall nat get $r in-interface] != $wanDet) do={ :put ("  WARN  " . $c . " in-interface is not the detected WAN " . $wanDet); :set nWarn ($nWarn + 1) }
         } else={
           :local other 0
-          :foreach r in=[/ip firewall nat find where chain=dstnat protocol=tcp dst-port=$pub] do={
+          :foreach r in=[/ip firewall nat find where chain=dstnat protocol="tcp" dst-port=$pub] do={
             :if ([:pick [:tostr [/ip firewall nat get $r comment]] 0 12] != "xui:hairpin-") do={ :set other ($other + 1) }
           }
           :if ($other > 0) do={
@@ -987,7 +1061,7 @@
       :if ($ipv in 10.0.0.0/8 || $ipv in 172.16.0.0/12 || $ipv in 192.168.0.0/16 || $ipv in 100.64.0.0/10) do={
         :error ("the WAN ip " . $wip . " is private (the router is behind another NAT): Let's Encrypt cannot reach it. Use: \$xui tls apply self")
       }
-      :foreach r in=[/ip firewall nat find where chain=dstnat protocol=tcp dst-port=80] do={
+      :foreach r in=[/ip firewall nat find where chain=dstnat protocol="tcp" dst-port="80" !disabled] do={
         :if ([:tostr [/ip firewall nat get $r comment]] != "xui:acme") do={ :error "another dstnat rule already uses tcp/80; Caddy needs router port 80 for Let's Encrypt. Use: \$xui tls apply self" }
       }
       :foreach a in=[/ip address find where address=($prefix . "1/24")] do={ :set br [/ip address get $a interface] }
